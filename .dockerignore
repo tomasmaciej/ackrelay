@@ -1,0 +1,27 @@
+# Only inputs required to build the gateway.
+**
+!go.mod
+!go.sum
+!LICENSE
+!api/
+!api/**
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+!pkg/
+!pkg/**
+
+# Defense in depth for accidentally misplaced credentials or artifacts.
+**/.git
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/*.crt
+**/*.p12
+**/*.pfx
+**/*.json
+**/*.log
+**/*.out
+**/*.test

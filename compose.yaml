@@ -1,0 +1,19 @@
+# Local development on Linux only; all listeners use loopback and plaintext.
+services:
+  ackrelay:
+    build:
+      context: .
+    network_mode: host
+    command: ["-config", "/etc/ackrelay/config.json"]
+    volumes:
+      - ./configs/ackrelay.dev.json:/etc/ackrelay/config.json:ro,Z
+    environment:
+      GRPC_SERVICE_TOKEN: ${GRPC_SERVICE_TOKEN:?set GRPC_SERVICE_TOKEN}
+      TICKET_ACTIVE_KEY: ${TICKET_ACTIVE_KEY:-primary}
+      TICKET_KEYS: ${TICKET_KEYS:?set TICKET_KEYS}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 45s

@@ -1,0 +1,213 @@
+syntax = "proto3";
+
+package notification.v1;
+
+option go_package = "github.com/tomasmaciej/ackrelay/api/gen/notification/v1;notificationv1";
+
+// Private API for trusted backends. All RPCs require service authentication.
+// Callers should set deadlines; a failed Publish may have partial effects.
+service NotificationGatewayService {
+  rpc Publish(PublishRequest) returns (PublishResponse);
+  rpc MintTicket(MintTicketRequest) returns (MintTicketResponse);
+  rpc Presence(PresenceRequest) returns (PresenceResponse);
+  rpc Disconnect(DisconnectRequest) returns (DisconnectResponse);
+  rpc Health(HealthRequest) returns (HealthResponse);
+}
+
+enum DeliveryMode {
+  DELIVERY_MODE_UNSPECIFIED = 0;
+  // Completes a delivery attempt without waiting for acknowledgements.
+  DELIVERY_MODE_BEST_EFFORT = 1;
+  // Requires an acknowledgement from at least one eligible session per target.
+  DELIVERY_MODE_REQUIRE_ACK = 2;
+}
+
+enum DeliveryStatus {
+  DELIVERY_STATUS_UNSPECIFIED = 0;
+  // At least one successful enqueue; not proof of network receipt.
+  DELIVERY_STATUS_QUEUED = 1;
+  DELIVERY_STATUS_ACKNOWLEDGED = 2;
+  DELIVERY_STATUS_OFFLINE = 3;
+  DELIVERY_STATUS_REJECTED = 4;
+  DELIVERY_STATUS_ACK_TIMEOUT = 5;
+  DELIVERY_STATUS_DISCONNECTED = 6;
+}
+
+enum Transport {
+  TRANSPORT_UNSPECIFIED = 0;
+  TRANSPORT_WEBSOCKET = 1;
+  TRANSPORT_TCP = 2;
+}
+
+message Event {
+  // Stable business identifier. Reuse across retries and deduplicate by this ID.
+  string event_id = 1;
+  string event_type = 2;
+  // Optional payload. When nonempty, it must be valid UTF-8 JSON.
+  // JSON byte representation need not be identical across transports.
+  bytes payload_json = 3;
+}
+
+message Target {
+  // Required even when selecting a specific device or session.
+  string user_id = 1;
+  // An absent selector covers the user's eligible sessions.
+  // An explicitly selected identifier must be nonempty.
+  oneof selector {
+    string device_id = 2;
+    string session_id = 3;
+  }
+}
+
+message PublishRequest {
+  Event event = 1;
+  // Nonempty, distinct targets, subject to the configured server limit.
+  repeated Target targets = 2;
+  DeliveryMode delivery_mode = 3;
+  // In milliseconds. BEST_EFFORT requires zero; REQUIRE_ACK uses the
+  // configured default when zero and is subject to the server's maximum.
+  uint32 ack_timeout_ms = 4;
+}
+
+// Outcome for one requested target.
+message RecipientDelivery {
+  Target target = 1;
+  DeliveryStatus status = 2;
+  // Number of matching connections in the routing snapshot.
+  uint32 matched_connections = 3;
+  // Successful enqueues, not confirmed network deliveries.
+  uint32 queued_connections = 4;
+  // Session satisfying REQUIRE_ACK; populated for ACKNOWLEDGED outcomes.
+  string acknowledged_session_id = 5;
+}
+
+// Neither mode provides durability, atomic fan-out, exactly-once delivery,
+// automatic retry or global ordering. An RPC error or timeout may leave
+// earlier enqueues intact; retries should reuse the original event_id.
+message PublishResponse {
+  // True if every target satisfies the requested policy.
+  // BEST_EFFORT: QUEUED, OFFLINE and REJECTED satisfy a completed attempt.
+  // REQUIRE_ACK: only ACKNOWLEDGED satisfies the policy. One eligible session
+  // per target suffices; overlapping targets may share an acknowledgement.
+  bool policy_satisfied = 1;
+  repeated RecipientDelivery deliveries = 2;
+}
+
+// Tickets are bound to the transport and issuing gateway instance lifetime.
+// They are single-use by default.
+message MintTicketRequest {
+  string user_id = 1;
+  Transport transport = 2;
+  string device_id = 3;
+  string client_kind = 4;
+  // Lifetime in whole seconds; zero selects the configured default.
+  uint32 ttl_seconds = 5;
+}
+
+message MintTicketResponse {
+  // Treat as a secret. Obtain a fresh ticket for each reconnect.
+  string ticket = 1;
+  // Absolute Unix timestamp in seconds; not the lifetime of a connected session.
+  int64 expires_unix = 2;
+}
+
+message SessionInfo {
+  string session_id = 1;
+  string user_id = 2;
+  string device_id = 3;
+  Transport transport = 4;
+  string client_kind = 5;
+  // Absolute Unix timestamp in milliseconds.
+  int64 connected_unix_ms = 6;
+}
+
+message PresenceRequest {
+  Target target = 1;
+  // Zero selects the configured default page size.
+  uint32 page_size = 2;
+  // Opaque cursor bound to the target; empty for the first page.
+  string page_token = 3;
+}
+
+// Live index, not a consistent snapshot across pages. Prepared sessions may
+// appear before replacement commits or delivery writes are enabled.
+message PresenceResponse {
+  repeated SessionInfo sessions = 1;
+  string next_page_token = 2;
+}
+
+message DisconnectRequest {
+  // Covers matching reserved, prepared and committed sessions.
+  // Does not revoke all previously minted unused tickets.
+  Target target = 1;
+}
+
+message DisconnectResponse {
+  uint32 matched_connections = 1;
+  // Logical session closures, not completed network close handshakes.
+  uint32 closing_connections = 2;
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  // Process readiness, not a guarantee of available delivery capacity.
+  bool ready = 1;
+  // Indexed prepared and committed connections; may briefly include closed entries.
+  uint32 active_connections = 2;
+}
+
+// Native TCP uses a uint32 big-endian length followed by a serialized
+// protobuf message over TLS. ClientHello is the first client message.
+message ClientHello {
+  uint32 protocol_version = 1;
+  string ticket = 2;
+}
+
+// The session is routable before Ready is sent, but deliveries cannot be
+// written before Ready. Replacement commits after the Ready write.
+// Ready does not guarantee that the connection remains open.
+message Ready {
+  uint32 protocol_version = 1;
+  string session_id = 2;
+}
+
+message Delivery {
+  // Delivery receipt, distinct from event_id. REQUIRE_ACK receipts are
+  // session-specific; acknowledge each required receipt, including duplicates.
+  string delivery_id = 1;
+  Event event = 2;
+  bool ack_required = 3;
+}
+
+// Send after successful application processing. Both identifiers must match
+// the delivery; session identity is taken from the authenticated connection.
+// An ACK is not proof of a user's action.
+message Ack {
+  string delivery_id = 1;
+  string event_id = 2;
+}
+
+message Ping {
+  uint64 nonce = 1;
+}
+
+message Pong {
+  // Echo the Ping nonce. A Pong is not a delivery acknowledgement.
+  uint64 nonce = 1;
+}
+
+message ServerFrame {
+  oneof body {
+    Ready ready = 1;
+    Delivery delivery = 2;
+    Ping ping = 3;
+  }
+}
+
+message ClientFrame {
+  oneof body {
+    Ack ack = 1;
+    Pong pong = 2;
+  }
+}

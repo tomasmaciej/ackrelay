@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>AckRelay demo</title>
+<h1>AckRelay WebSocket demo</h1>
+<p><label>Gateway endpoint <input id="endpoint" value="ws://127.0.0.1:8080/ws" size="40"></label></p>
+<p><label>One-use ticket <input id="ticket" type="password" autocomplete="off"></label></p>
+<button id="connect">Connect</button> <button id="disconnect" disabled>Disconnect</button>
+<p id="status" role="status">Disconnected</p><pre id="log"></pre>
+<script type="module" src="./client.js"></script></html>

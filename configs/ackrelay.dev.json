@@ -1,0 +1,20 @@
+{
+  "grpc": {
+    "addr": "127.0.0.1:50051",
+    "insecure": true
+  },
+  "http": {
+    "addr": "127.0.0.1:8080",
+    "insecure": true
+  },
+  "websocket": {
+    "enabled": true,
+    "origins": ["localhost:3000", "127.0.0.1:3000"]
+  },
+  "tcp": {
+    "enabled": true,
+    "addr": "127.0.0.1:9000",
+    "insecure": true
+  },
+  "admin_addr": "127.0.0.1:9090"
+}

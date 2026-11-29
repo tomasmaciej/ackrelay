@@ -1,0 +1,191 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect documentation-only changes
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          code=true
+          case "$EVENT_NAME" in
+            pull_request) base="$PR_BASE" ;;
+            push) base="$PUSH_BEFORE" ;;
+            *) base="" ;;
+          esac
+          # Unknown history and manual runs require full validation.
+          if [[ -n "$base" ]] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            git diff --no-renames --name-only -z "$base" HEAD > "$RUNNER_TEMP/changed-files"
+            if [[ -s "$RUNNER_TEMP/changed-files" ]]; then
+              code=false
+              while IFS= read -r -d '' path; do
+                case "$path" in
+                  README.md|CONTRIBUTING.md|SECURITY.md) ;;
+                  *) code=true; break ;;
+                esac
+              done < "$RUNNER_TEMP/changed-files"
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+  quality:
+    name: Quality
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          git ls-files -z -- '*.go' | xargs -0 -r gofmt -l > "$RUNNER_TEMP/unformatted"
+          if [[ -s "$RUNNER_TEMP/unformatted" ]]; then
+            cat "$RUNNER_TEMP/unformatted"
+            exit 1
+          fi
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          protoc --version
+      - name: Verify committed protobuf bindings and dependencies
+        run: |
+          set -euo pipefail
+          bash scripts/generate-proto.sh
+          # Ignore only protoc version comments, not generated code changes.
+          git diff --exit-code -I '^//[[:space:]]+protoc[[:space:]]+v[0-9]' -- api/gen
+          test -z "$(git ls-files --others --exclude-standard -- api/gen)"
+          git ls-files --error-unmatch go.sum
+          go mod tidy -diff
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+      - name: Check known vulnerabilities
+        run: |
+          set -euo pipefail
+          export PATH="$(go env GOROOT)/bin:$PATH"
+          export GOTOOLCHAIN=local
+          GOBIN="$RUNNER_TEMP" go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          "$RUNNER_TEMP/govulncheck" -show verbose ./...
+          CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$RUNNER_TEMP/ackrelay-vuln" ./cmd/ackrelay
+          "$RUNNER_TEMP/govulncheck" -mode=binary "$RUNNER_TEMP/ackrelay-vuln"
+
+  test:
+    name: Tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Vet, test and build
+        run: |
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race -count=1 ./...
+          go build -mod=readonly ./...
+
+  docker:
+    name: Docker smoke test
+    needs: [quality, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Smoke test local Compose deployment
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GRPC_SERVICE_TOKEN="$(openssl rand -hex 32)"
+          export TICKET_ACTIVE_KEY=primary
+          export TICKET_KEYS="primary:$(openssl rand -base64 32)"
+          echo "::add-mask::$GRPC_SERVICE_TOKEN"
+          echo "::add-mask::$TICKET_KEYS"
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if (( rc != 0 )); then
+              docker compose ps -a || true
+              docker compose logs --no-color --tail=100 || true
+            fi
+            docker compose down --timeout 45 || { if (( rc == 0 )); then rc=1; fi; }
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          docker compose config --quiet
+          docker compose up --build -d
+          curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 --max-time 2 http://127.0.0.1:9090/readyz
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:9090/healthz
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:9090/metrics > /dev/null
+
+  required:
+    name: CI required
+    needs: [changes, quality, test, docker]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify CI result
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          QUALITY_RESULT: ${{ needs.quality.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          DOCKER_RESULT: ${{ needs.docker.result }}
+        run: |
+          set -euo pipefail
+          [[ "$CHANGES_RESULT" == success ]]
+          case "$CODE_CHANGED" in
+            false)
+              [[ "$QUALITY_RESULT" == skipped && "$TEST_RESULT" == skipped && "$DOCKER_RESULT" == skipped ]]
+              echo 'Documentation-only changes; code checks not required.'
+              ;;
+            true)
+              [[ "$QUALITY_RESULT" == success && "$TEST_RESULT" == success && "$DOCKER_RESULT" == success ]]
+              echo 'All code checks passed.'
+              ;;
+            *) exit 1 ;;
+          esac
