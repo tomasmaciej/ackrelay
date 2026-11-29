@@ -89,7 +89,7 @@ jobs:
           set -euo pipefail
           bash scripts/generate-proto.sh
           # Ignore only protoc version comments, not generated code changes.
-          git diff --exit-code -I '^//[[:space:]]+protoc[[:space:]]+v[0-9]' -- api/gen
+          git diff --exit-code -I '^//[[:space:]]+(-[[:space:]]+)?protoc[[:space:]]+v[0-9]' -- api/gen
           test -z "$(git ls-files --others --exclude-standard -- api/gen)"
           git ls-files --error-unmatch go.sum
           go mod tidy -diff
