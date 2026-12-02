@@ -1,0 +1,270 @@
+name: Release distribution
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yaml'
+      - 'scripts/release-scan.sh'
+      - 'Dockerfile'
+      - '.dockerignore'
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-distribution-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release input
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      image: ${{ steps.validate.outputs.image }}
+      revision: ${{ steps.validate.outputs.revision }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=$(git rev-parse HEAD)
+          version="pr-${GITHUB_RUN_ID}"
+          if [[ $GITHUB_REF == refs/tags/* ]]; then
+            version=$GITHUB_REF_NAME
+            [[ $version =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]]
+            git merge-base --is-ancestor "$revision" origin/main
+            gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$revision/check-runs?per_page=100" \
+              | jq -se 'any(.[].check_runs[]; .name == "CI required" and .app.slug == "github-actions" and .conclusion == "success")'
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+  qualify:
+    name: Release qualification (${{ matrix.arch }})
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build and test exact image
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          REVISION: ${{ needs.validate.outputs.revision }}
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          [[ $(go env GOHOSTOS)/$(go env GOHOSTARCH) == linux/$ARCH ]]
+          image="ackrelay:release-$ARCH"
+          docker build --pull --platform "linux/$ARCH" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$REVISION" -t "$image" .
+          [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image") == linux/$ARCH ]]
+          bash scripts/smoke-container.sh "$image"
+      - name: Scan and generate SBOM
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: bash scripts/release-scan.sh "ackrelay:release-$ARCH" "$ARCH" evidence
+      - name: Save qualified image
+        if: github.ref_type == 'tag'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker image inspect --format '{{.Id}}' "ackrelay:release-$ARCH" > "evidence/image-id-$ARCH.txt"
+          docker save "ackrelay:release-$ARCH" | gzip -n > "evidence/image-$ARCH.tar.gz"
+          (cd evidence && sha256sum "image-$ARCH.tar.gz" > "archive-$ARCH.sha256")
+      - name: Upload qualification evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qualification-${{ matrix.arch }}
+          path: evidence/
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 7
+
+  stage:
+    name: Stage qualified images in GHCR
+    if: github.ref_type == 'tag'
+    needs: [validate, qualify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.stage.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: qualification-*
+          path: evidence
+          merge-multiple: true
+      - name: Push qualified image manifests
+        id: stage
+        env:
+          IMAGE: ${{ needs.validate.outputs.image }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          cd evidence
+          refs=()
+          for arch in amd64 arm64; do
+            sha256sum --check "archive-$arch.sha256"
+            gzip -dc "image-$arch.tar.gz" | docker load
+            local_image="ackrelay:release-$arch"
+            [[ $(docker image inspect --format '{{.Id}}' "$local_image") == "$(cat "image-id-$arch.txt")" ]]
+            [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$local_image") == linux/$arch ]]
+            target="$IMAGE:stage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arch"
+            docker tag "$local_image" "$target"
+            docker push "$target"
+            # Resolve the registry digest, not a local config digest.
+            digest=$(docker buildx imagetools inspect "$target" --format '{{json .Manifest}}' | jq -er '.digest')
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            docker buildx imagetools inspect "$IMAGE@$digest" --raw | jq -e 'has("config") and (has("manifests") | not)'
+            refs+=("$IMAGE@$digest")
+            printf '%s\n' "$digest" > "manifest-$arch.txt"
+          done
+          staging="$IMAGE:stage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker buildx imagetools create -t "$staging" "${refs[@]}"
+          digest=$(docker buildx imagetools inspect "$staging" --format '{{json .Manifest}}' | jq -er '.digest')
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect "$IMAGE@$digest" --raw > manifest.json
+          jq -e --arg amd "$(cat manifest-amd64.txt)" --arg arm "$(cat manifest-arm64.txt)" '
+            (.manifests | length == 2) and
+            any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $amd) and
+            any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64" and .digest == $arm)' manifest.json
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          printf '%s@%s\n' "$IMAGE" "$digest" > image-digest.txt
+          rm -- image-*.tar.gz archive-*.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-evidence
+          path: evidence/
+          if-no-files-found: error
+          overwrite: true
+
+  verify:
+    name: Verify public image (${{ matrix.arch }})
+    needs: [validate, stage]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-evidence
+          path: evidence
+      - name: Anonymous pull and smoke test by immutable digest
+        env:
+          IMAGE: ${{ needs.validate.outputs.image }}
+          DIGEST: ${{ needs.stage.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          ref="$IMAGE@$DIGEST"
+          docker pull --platform "linux/$ARCH" "$ref"
+          [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref") == linux/$ARCH ]]
+          [[ $(docker image inspect --format '{{.Id}}' "$ref") == "$(cat "evidence/image-id-$ARCH.txt")" ]]
+          bash scripts/smoke-container.sh "$ref"
+
+  publish:
+    name: Publish version and GitHub Release
+    needs: [validate, stage, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-evidence
+          path: evidence
+      - name: Publish verified digest and release evidence
+        env:
+          IMAGE: ${{ needs.validate.outputs.image }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          DIGEST: ${{ needs.stage.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          # Do not silently overwrite an existing version or release.
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Release already exists; inspect it before retrying.' >&2; exit 1
+          fi
+          if existing=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' 2>/dev/null); then
+            [[ $(jq -er '.digest' <<< "$existing") == "$DIGEST" ]]
+          fi
+          cd evidence
+          sha256sum *.json *.txt > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          # Copy the tested index, without rebuilding or changing its digest.
+          docker buildx imagetools create -t "$IMAGE:$VERSION" "$IMAGE@$DIGEST"
+          [[ $(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -er '.digest') == "$DIGEST" ]]
+          flags=(--prerelease --latest=false)
+          if [[ $VERSION != *-rc.* ]]; then
+            flags=(--latest)
+          fi
+          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "AckRelay $VERSION" --generate-notes "${flags[@]}" \
+            *.json *.txt SHA256SUMS
+          if [[ $VERSION != *-rc.* ]]; then
+            minor=${VERSION%.*}
+            docker buildx imagetools create -t "$IMAGE:$minor" -t "$IMAGE:latest" "$IMAGE@$DIGEST"
+            for tag in "$minor" latest; do
+              [[ $(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{json .Manifest}}' | jq -er '.digest') == "$DIGEST" ]]
+            done
+          fi
+          gh release edit "$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"

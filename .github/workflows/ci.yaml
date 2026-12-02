@@ -160,9 +160,43 @@ jobs:
           curl --fail --silent --show-error --max-time 5 http://127.0.0.1:9090/healthz
           curl --fail --silent --show-error --max-time 5 http://127.0.0.1:9090/metrics > /dev/null
 
+  distribution:
+    name: Container distribution (${{ matrix.arch }})
+    needs: [quality, test]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build and qualify production image
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          [[ "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" == "linux/$ARCH" ]]
+          image="ackrelay:ci-$ARCH"
+          docker build --pull --platform "linux/$ARCH" -t "$image" .
+          [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" == "linux/$ARCH" ]]
+          bash scripts/smoke-container.sh "$image"
+
   required:
     name: CI required
-    needs: [changes, quality, test, docker]
+    needs: [changes, quality, test, docker, distribution]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -175,16 +209,17 @@ jobs:
           QUALITY_RESULT: ${{ needs.quality.result }}
           TEST_RESULT: ${{ needs.test.result }}
           DOCKER_RESULT: ${{ needs.docker.result }}
+          DISTRIBUTION_RESULT: ${{ needs.distribution.result }}
         run: |
           set -euo pipefail
           [[ "$CHANGES_RESULT" == success ]]
           case "$CODE_CHANGED" in
             false)
-              [[ "$QUALITY_RESULT" == skipped && "$TEST_RESULT" == skipped && "$DOCKER_RESULT" == skipped ]]
+              [[ "$QUALITY_RESULT" == skipped && "$TEST_RESULT" == skipped && "$DOCKER_RESULT" == skipped && "$DISTRIBUTION_RESULT" == skipped ]]
               echo 'Documentation-only changes; code checks not required.'
               ;;
             true)
-              [[ "$QUALITY_RESULT" == success && "$TEST_RESULT" == success && "$DOCKER_RESULT" == success ]]
+              [[ "$QUALITY_RESULT" == success && "$TEST_RESULT" == success && "$DOCKER_RESULT" == success && "$DISTRIBUTION_RESULT" == success ]]
               echo 'All code checks passed.'
               ;;
             *) exit 1 ;;
