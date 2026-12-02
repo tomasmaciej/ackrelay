@@ -365,7 +365,7 @@ bash scripts/smoke-container.sh
 bash scripts/smoke-container.sh ackrelay:local
 ```
 
-For development guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md). Maintainers can refer to the [release process](docs/releasing.md). See [SECURITY.md](SECURITY.md) for security guidance and [CHANGELOG.md](CHANGELOG.md) for release history.
+For development guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md). See [SECURITY.md](SECURITY.md) for security guidance and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## License
 
