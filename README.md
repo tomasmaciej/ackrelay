@@ -42,37 +42,19 @@ A successful RPC is not necessarily a successful delivery. Check `policy_satisfi
 
 Overlapping targets share one enqueue per session, while their policies are evaluated independently. A user-wide target does not require every connected device to acknowledge.
 
-For durable delivery, persist the event in a backend-owned transactional outbox, publish with `REQUIRE_ACK` and mark completion only when the policy is satisfied. Retry with backoff and the same `EventID` on an RPC error or an unsatisfied policy. Clients should deduplicate business effects by `EventID` and acknowledge the current `DeliveryID` after successful or already-completed processing. In `REQUIRE_ACK`, each eligible session receives its own unpredictable receipt in `DeliveryID`; it is valid only for that session and the current attempt. Never reuse another session’s receipt. `BEST_EFFORT` does not require ACKs. Cancellation cannot undo already queued events; duplicates are possible. Exactly-once delivery is not guaranteed.
+## Container image
+
+```sh
+docker pull ghcr.io/tomasmaciej/ackrelay:v0.1.1
+```
+
+Select a published version from [GitHub Releases](https://github.com/tomasmaciej/ackrelay/releases). Docker automatically selects `linux/amd64` or `linux/arm64`. The image is based on `scratch`, runs as `65532:65532`, and contains the gateway and license notices. It has no shell or system CA bundle. Provide TLS certificates, configuration and secrets at runtime. Go is not required to run the image.
+
+See the [deployment guide](docs/deployment.md) for running the image and verifying release artifacts.
 
 ## Quickstart
 
-Run from the repository root. Use Go 1.27.4 for the qualified development build, or a compatible supported patch release. The `go` directive in `go.mod` defines the minimum toolchain; it is not a production security guarantee. The examples below require Bash, OpenSSL and, for the browser demo, Python 3.
-
-Generated Go bindings in `api/gen` and `go.sum` are required for normal builds. You do not need Protocol Buffers compiler tools for a normal build with these files present.
-
-### Development prerequisites
-
-Install Go using the [official installation instructions](https://go.dev/doc/install). For regenerating bindings, install `protoc`. The following are examples of package-manager commands for development tools:
-
-| Platform | Command |
-| --- | --- |
-| Debian / Ubuntu | `sudo apt install protobuf-compiler openssl python3 curl` |
-| Fedora / RHEL-compatible distributions (where available) | `sudo dnf install protobuf-compiler openssl python3 curl` |
-| Arch Linux | `sudo pacman -S protobuf openssl python curl` |
-| openSUSE | `sudo zypper install protobuf-devel openssl python3 curl` |
-| macOS (Homebrew) | `brew install protobuf openssl python` |
-| Windows | Install Go, then use WSL with the appropriate Linux instructions for the Bash-based workflow. |
-
-Alternatively, obtain `protoc` from the [official Protocol Buffers installation guide](https://protobuf.dev/installation/). Ensure Bash and the required commands are available on `PATH`. Python 3 is only needed for the browser demo. Docker and Docker Compose are optional for native development.
-
-When bindings need to be generated or regenerated, run:
-
-```bash
-bash scripts/generate-proto.sh
-go mod tidy
-```
-
-Commit generated bindings and `go.sum` before using CI. The Go application is not tied to Fedora; native builds and the local Docker Compose workflow have different platform requirements. The commands below use Bash (on Windows, use WSL or adapt the commands to your shell).
+Run the following commands from the repository root. You will need Go 1.27.4, Bash and OpenSSL. Python 3 is required for the browser example. Use the committed `go.sum` and generated Protobuf bindings. You only need `protoc` to regenerate the bindings (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ```sh
 go mod download
@@ -231,7 +213,13 @@ Provide `GRPC_SERVICE_TOKEN` (32–1024 printable ASCII characters without white
 
 ## Go backend SDK
 
-The Go module is `github.com/tomasmaciej/ackrelay`. Once a public release is available, use `go get github.com/tomasmaciej/ackrelay@v0.1.0` to install the SDK at the first release tag (or select a newer release explicitly).
+Install the Go SDK:
+
+```sh
+go get github.com/tomasmaciej/ackrelay@v0.1.1
+```
+
+Use an available version from [GitHub Releases](https://github.com/tomasmaciej/ackrelay/releases).
 
 ```go
 import (
@@ -327,20 +315,18 @@ ACK field names are canonical and case-sensitive; duplicate top-level keys, inva
 
 The receivers demonstrate processing by displaying events. Replace that logic with your application processing before acknowledging. Never expose service tokens or signing keys to end clients. The examples deliberately display payloads and print minted tickets for demonstration; do not copy this logging into production. The native sample processes events inline with heartbeat handling. A production receiver should separate control frames from long-running business work using a bounded worker queue, serialize writes, and reconnect with backoff and fresh tickets.
 
-## Docker (local development with Linux host networking)
+## Docker Compose (development)
 
-Create `.env` as described above, then run:
+Create `.env` as in the Quickstart, then run:
 
 ```sh
 docker compose config --quiet
 docker compose up --build
 ```
 
-Check the administration endpoints shown above from another terminal. Stop and remove the container with `docker compose down` after use.
+Stop with `docker compose down`. The example uses Linux host networking and plaintext loopback listeners. It is not a production deployment. On macOS or Windows, use the native Quickstart or a Linux environment. For production, see [deployment](docs/deployment.md).
 
-The Compose example uses Linux host networking to preserve loopback-only listeners, including administration. It mounts the development JSON file read-only, injects only the required secret settings, drops Linux capabilities and uses a non-root image user. The `Z` mount option supports SELinux environments such as Fedora; it relabels the mounted file for private container use. Host networking is not a portable default for all Docker environments and provides less network isolation than a bridge. The supplied Compose file targets Linux Docker Engine. On macOS or Windows, use the native Quickstart (or a suitable Linux environment); a bridge-network deployment needs a separate listener and port-publishing configuration. Do not simply publish ports for listeners bound to container loopback. Do not use this plaintext setup in production.
-
-For a standalone build, `docker build -t ackrelay:local .` expects committed `go.sum` and generated bindings. It does not regenerate Protobuf or run `go mod tidy`. The Dockerfile defaults to Go 1.27.4 and disables automatic toolchain switching in the build stage. Compose inherits that default; override it explicitly with `docker compose build --build-arg GO_VERSION=<version>` followed by `docker compose up`, or use `docker build --build-arg GO_VERSION=<version> ...`. Use a compatible, supported patch release and rebuild with refreshed base images for production. Mount a private configuration and readable certificate/key files at runtime, grant the non-root UID appropriate access, and use verified TLS. Keep backend and admin endpoints restricted. Set the orchestrator's termination grace period longer than `shutdown_timeout`; the local Compose example uses 45 seconds for the default 40-second budget. The shutdown budget starts before stopping admission, and readiness is cleared during shutdown. The gateway drains publications and force-closes raw sockets near the deadline; process termination is still cooperative, not a hard real-time guarantee. A second SIGINT or SIGTERM after signal handling has been restored uses the default process termination behavior.
+Build from source with `docker build -t ackrelay:local .`. Generated bindings and `go.sum` must be present. Override the builder with `--build-arg GO_VERSION=<version>` if needed.
 
 ## Admission observability
 
@@ -371,9 +357,15 @@ go test -race -v -run='^TestGateway' ./internal/app
 go test ./pkg/protocol/tcp -run='^$' -bench=. -benchmem
 ```
 
-Admission regression tests also live in `internal/delivery/{connection,grpc,tcp,websocket}`. Integration tests live in `internal/app/gateway_integration_test.go`; the gateway uses actual network listeners and the tests cover WebSocket, native TCP, mixed transports, verified TLS, ACK timeouts, presence and graceful shutdown. See [CONTRIBUTING.md](CONTRIBUTING.md) for regeneration and CI checks.
+Run the container smoke test with Docker, Go, Bash and OpenSSL:
 
-See [SECURITY.md](SECURITY.md) for deployment constraints and vulnerability reporting. Local test results do not replace production capacity testing or independent security review.
+```sh
+bash scripts/smoke-container.sh
+# Test an existing local image:
+bash scripts/smoke-container.sh ackrelay:local
+```
+
+For development guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md). Maintainers can refer to the [release process](docs/releasing.md). See [SECURITY.md](SECURITY.md) for security guidance and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## License
 
