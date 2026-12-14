@@ -325,4 +325,15 @@ func TestGatewayGRPCMTLSCanBeEnabledLiveOnReload(t *testing.T) {
 	if err := checkGRPCHealth(ctx, grpcAddr, base.ServiceToken, mtlsClient); err != nil {
 		t.Fatalf("client with cert failed after enabling mTLS: %v", err)
 	}
+
+	// Disable mTLS live via reload: client without certificate succeeds again.
+	mu.Lock()
+	current.GRPC.ClientCAFile = ""
+	mu.Unlock()
+	if err := triggerReload(); err != nil {
+		t.Fatalf("disable mTLS reload: %v", err)
+	}
+	if err := checkGRPCHealth(ctx, grpcAddr, base.ServiceToken, serverTLS.Clone()); err != nil {
+		t.Fatalf("client without cert failed after disabling mTLS: %v", err)
+	}
 }

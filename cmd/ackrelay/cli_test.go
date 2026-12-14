@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"runtime/debug"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -120,5 +121,22 @@ func TestCLICheckConfig(t *testing.T) {
 	errBuf.Reset()
 	if code := runArgs([]string{"-check-config", "-config", invalidPath}, &out, &errBuf); code != 1 {
 		t.Fatalf("invalid JSON exit=%d, want 1", code)
+	}
+}
+
+func TestFormatVersionExplicitCommitIgnoresVCSModified(t *testing.T) {
+	info := &debug.BuildInfo{
+		GoVersion: "go1.27.4",
+		Main:      debug.Module{Version: "(devel)"},
+		Settings: []debug.BuildSetting{
+			{Key: "vcs.revision", Value: "1111111111111111"},
+			{Key: "vcs.modified", Value: "true"},
+		},
+	}
+	if got := formatVersion("v0.2.0", "abcdef0123456789", "go1.27.4", info); got != "ackrelay v0.2.0 (abcdef012345, go1.27.4)" {
+		t.Fatalf("explicit commit appended dirty or wrong format: %q", got)
+	}
+	if got := formatVersion("", "", "go1.27.4", info); got != "ackrelay dev (111111111111-dirty, go1.27.4)" {
+		t.Fatalf("VCS fallback mismatch: %q", got)
 	}
 }

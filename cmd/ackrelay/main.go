@@ -82,11 +82,16 @@ func runArgs(args []string, stdout, stderr io.Writer) int {
 }
 
 func versionString() string {
-	v := strings.TrimSpace(version)
-	rev := strings.TrimSpace(commit)
+	info, _ := debug.ReadBuildInfo()
+	return formatVersion(version, commit, runtime.Version(), info)
+}
+
+func formatVersion(ver, rev, goVer string, info *debug.BuildInfo) string {
+	v := strings.TrimSpace(ver)
+	r := strings.TrimSpace(rev)
+	explicitCommit := r != ""
 	dirty := false
-	goVer := runtime.Version()
-	if info, ok := debug.ReadBuildInfo(); ok && info != nil {
+	if info != nil {
 		if v == "" && info.Main.Version != "" && info.Main.Version != "(devel)" {
 			v = info.Main.Version
 		}
@@ -96,25 +101,27 @@ func versionString() string {
 		for _, s := range info.Settings {
 			switch s.Key {
 			case "vcs.revision":
-				if rev == "" {
-					rev = s.Value
+				if !explicitCommit {
+					r = s.Value
 				}
 			case "vcs.modified":
-				dirty = s.Value == "true"
+				if !explicitCommit {
+					dirty = s.Value == "true"
+				}
 			}
 		}
 	}
 	if v == "" {
 		v = "dev"
 	}
-	if len(rev) > 12 {
-		rev = rev[:12]
+	if len(r) > 12 {
+		r = r[:12]
 	}
-	if rev != "" {
+	if r != "" {
 		if dirty {
-			rev += "-dirty"
+			r += "-dirty"
 		}
-		return fmt.Sprintf("ackrelay %s (%s, %s)", v, rev, goVer)
+		return fmt.Sprintf("ackrelay %s (%s, %s)", v, r, goVer)
 	}
 	return fmt.Sprintf("ackrelay %s (%s)", v, goVer)
 }

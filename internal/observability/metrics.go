@@ -57,7 +57,9 @@ type Metrics struct {
 	ioDurations   [3][connection.IOOperationCount]histogram
 	ioResults     [3][connection.IOOperationCount][3]atomic.Uint64
 	durations     [3]histogram
-	reloads       [2]atomic.Uint64
+	reloads           [2]atomic.Uint64
+	lastReloadSuccess atomic.Uint64
+	lastReloadUnix    atomic.Int64
 }
 
 var _ domain.Observer = (*Metrics)(nil)
@@ -125,13 +127,16 @@ func (m *Metrics) PublishFailed(d domain.DeliveryMode) { m.publishErrors[mode(d)
 
 func (m *Metrics) PublishPartialFailure(d domain.DeliveryMode) { m.partialErrors[mode(d)].Add(1) }
 
-// ReloadCompleted records the outcome of a live credential or TLS reload.
+// ReloadCompleted records the outcome and timestamp of a live credential or TLS reload.
 func (m *Metrics) ReloadCompleted(ok bool) {
+	m.lastReloadUnix.Store(time.Now().Unix())
 	if ok {
 		m.reloads[1].Add(1)
+		m.lastReloadSuccess.Store(1)
 		return
 	}
 	m.reloads[0].Add(1)
+	m.lastReloadSuccess.Store(0)
 }
 
 // ObserveIO records only bounded labels, never an error string or payload.
@@ -233,6 +238,10 @@ func (m *Metrics) write(w io.Writer, sources Sources) {
 	meta("reloads_total", "counter", "Live TLS and credential reload attempts by outcome.")
 	p("ackrelay_reloads_total{outcome=\"success\"} %d\n", m.reloads[1].Load())
 	p("ackrelay_reloads_total{outcome=\"error\"} %d\n", m.reloads[0].Load())
+	meta("last_reload_success", "gauge", "Whether the last live reload succeeded (1) or failed or has not run (0).")
+	p("ackrelay_last_reload_success %d\n", m.lastReloadSuccess.Load())
+	meta("last_reload_timestamp_seconds", "gauge", "Unix timestamp in seconds of the last live reload attempt, or 0 if none.")
+	p("ackrelay_last_reload_timestamp_seconds %d\n", m.lastReloadUnix.Load())
 	meta("transport_io_total", "counter", "Completed transport writes and heartbeat operations by outcome.")
 	for i, t := range transports {
 		for op := connection.IOWrite; op < connection.IOOperationCount; op++ {

@@ -115,7 +115,13 @@ func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, list
 		// Always wire GetConfigForClient on TLS gRPC so client CAs can be enabled
 		// or rotated on reload without restarting the listener.
 		gtls.GetConfigForClient = grpcCert.GetConfigForClient
-		tlsEndpoints = append(tlsEndpoints, tlsEndpoint{name: "grpc", reloader: grpcCert, allowClientCA: true, selectEP: func(cfg config.Config) config.Endpoint { return cfg.GRPC }})
+		tlsEndpoints = append(tlsEndpoints, tlsEndpoint{
+			name:          "grpc",
+			reloader:      grpcCert,
+			allowClientCA: true,
+			selectEP:      func(cfg config.Config) config.Endpoint { return cfg.GRPC },
+			baseEP:        func(b reloadBaseline) endpointBaseline { return b.grpc },
+		})
 	}
 	var rpcStats func() connection.RPCStats
 	var prepareTokens func([]string) (func(), error)
@@ -188,7 +194,12 @@ func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, list
 			return fmt.Errorf("HTTP TLS: %w", err)
 		}
 		if httpCert != nil {
-			tlsEndpoints = append(tlsEndpoints, tlsEndpoint{name: "http", reloader: httpCert, selectEP: func(cfg config.Config) config.Endpoint { return cfg.HTTP }})
+			tlsEndpoints = append(tlsEndpoints, tlsEndpoint{
+				name:     "http",
+				reloader: httpCert,
+				selectEP: func(cfg config.Config) config.Endpoint { return cfg.HTTP },
+				baseEP:   func(b reloadBaseline) endpointBaseline { return b.http },
+			})
 		}
 		if err = bind("websocket", c.HTTP.Addr, c.WebSocket.MaxConnections, c.WebSocket.MaxHandshakes, c.WebSocket.MaxInboundBytesPerSecond, c.WebSocket.InboundByteBurst, c.WSSources, traffic, func(l net.Listener) error {
 			if c.HTTP.Insecure {
@@ -205,7 +216,12 @@ func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, list
 			return fmt.Errorf("TCP TLS: %w", e)
 		}
 		if tcpCert != nil {
-			tlsEndpoints = append(tlsEndpoints, tlsEndpoint{name: "tcp", reloader: tcpCert, selectEP: func(cfg config.Config) config.Endpoint { return cfg.TCP }})
+			tlsEndpoints = append(tlsEndpoints, tlsEndpoint{
+				name:     "tcp",
+				reloader: tcpCert,
+				selectEP: func(cfg config.Config) config.Endpoint { return cfg.TCP },
+				baseEP:   func(b reloadBaseline) endpointBaseline { return b.tcp },
+			})
 		}
 		ts, err = tcp.New(tcp.Config{Connection: c.Native, MaxFrameBytes: c.TCPMaxFrameBytes, MaxInboundFrameBytes: c.TCPMaxInboundFrameBytes, MaxHandshakeFrameBytes: uint32(c.Ticket.MaxTokenBytes + 64), TLS: tc, Insecure: c.TCP.Insecure}, reg, tracker, tickets)
 		if err != nil {
@@ -250,7 +266,7 @@ func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, list
 		return err
 	}
 	reloader := &gatewayReloader{
-		initial:       c,
+		baseline:      newReloadBaseline(c),
 		loadConfig:    opts.LoadConfig,
 		tlsEndpoints:  tlsEndpoints,
 		tickets:       tickets,
@@ -275,31 +291,70 @@ func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, list
 	if ctx.Err() == nil && state.CompareAndSwap(starting, serving) {
 		log.Info("gateway ready", "grpc_mtls", c.GRPC.ClientCAFile != "")
 	}
-	var cause error
-	reloadCh := opts.Reload
-loop:
-	for {
-		select {
-		case <-ctx.Done():
-			break loop
-		case cause = <-results:
-			break loop
-		case _, ok := <-reloadCh:
-			if !ok {
-				reloadCh = nil
-				continue
-			}
-			reloadErr := reloader.Reload()
-			if reloadErr != nil {
-				log.Error("gateway reload failed", "error", reloadErr)
-			} else {
-				log.Info("gateway reloaded")
-			}
-			if opts.OnReload != nil {
-				opts.OnReload(reloadErr)
+	bgCtx, cancelBg := context.WithCancel(context.Background())
+	defer cancelBg()
+
+	// Periodically purge expired ticket replay and revocation entries so gauges
+	// stay accurate even during idle periods.
+	purgeInterval := min(max(c.Ticket.DefaultTTL, time.Second), time.Minute)
+	purgeDone := make(chan struct{})
+	go func() {
+		defer close(purgeDone)
+		ticker := time.NewTicker(purgeInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				tickets.PurgeExpired()
 			}
 		}
+	}()
+
+	// Run reloads asynchronously on a dedicated coalescing worker so slow
+	// filesystem I/O never delays SIGTERM handling or listener failure detection.
+	var reloadDone chan struct{}
+	if opts.Reload != nil {
+		reloadDone = make(chan struct{})
+		go func() {
+			defer close(reloadDone)
+			for {
+				select {
+				case <-bgCtx.Done():
+					return
+				case _, ok := <-opts.Reload:
+					if !ok {
+						return
+					}
+					if bgCtx.Err() != nil || ctx.Err() != nil {
+						return
+					}
+					res, reloadErr := reloader.Reload(bgCtx)
+					if reloadErr != nil && (bgCtx.Err() != nil || ctx.Err() != nil) {
+						return
+					}
+					if reloadErr != nil {
+						log.Error("gateway reload failed", "error", reloadErr)
+					} else if opts.LoadConfig != nil {
+						log.Info("gateway reloaded", "grpc_mtls", res.grpcMTLS, "service_tokens", res.serviceTokens, "active_ticket_key", res.activeTicketKey)
+					} else {
+						log.Info("gateway reloaded", "grpc_mtls", res.grpcMTLS)
+					}
+					if opts.OnReload != nil {
+						opts.OnReload(reloadErr)
+					}
+				}
+			}
+		}()
 	}
+
+	var cause error
+	select {
+	case <-ctx.Done():
+	case cause = <-results:
+	}
+	cancelBg()
 	drainStarted = time.Now()
 	stopping.Store(true)
 	state.Store(notReady)
@@ -369,6 +424,12 @@ loop:
 	if e := admin.Shutdown(stopCtx); e != nil {
 		_ = admin.Close()
 		drainErr = errors.Join(drainErr, e)
+	}
+	drainErr = errors.Join(drainErr, waitDone(stopCtx, purgeDone))
+	if reloadDone != nil {
+		reloadWaitCtx, cancelReloadWait := context.WithTimeout(stopCtx, 250*time.Millisecond)
+		_ = waitDone(reloadWaitCtx, reloadDone)
+		cancelReloadWait()
 	}
 	// Join listener goroutines within the remaining shutdown budget. The first
 	// result, if any, was already consumed as the shutdown cause.
