@@ -32,7 +32,7 @@ func (c PublishConfig) Validate() error {
 	switch {
 	case c.Limits.MaxPayloadBytes > 16<<20 || c.Limits.MaxTargets > 10000 || c.Limits.MaxEventTypeBytes > 4096:
 		return fmt.Errorf("%w: publish resource envelope", domain.ErrInvalidLimits)
-	case c.Limits.MaxIDBytes < 32 || c.Limits.MaxIDBytes > domain.DefaultLimits().MaxIDBytes:
+	case c.Limits.MaxIDBytes < 32 || c.Limits.MaxIDBytes > 4096:
 		return fmt.Errorf("%w: Limits.MaxIDBytes outside supported range", domain.ErrInvalidLimits)
 	case c.DefaultAckTimeout <= 0 || c.DefaultAckTimeout > c.Limits.MaxAckTimeout:
 		return fmt.Errorf("%w: DefaultAckTimeout outside supported range", domain.ErrInvalidLimits)

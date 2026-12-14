@@ -35,6 +35,7 @@ type Sources struct {
 	Egress         *session.Budget
 	Tickets        *ticket.Manager
 	WebSocket, TCP func() connection.GateStats
+	WSAuth         func() connection.WSAuthStats
 	Listeners      map[string]func() connection.ListenerStats
 	RPC            func() connection.RPCStats
 	Traffic        *connection.TrafficBudget
@@ -46,16 +47,19 @@ type histogram struct {
 	seconds float64
 }
 type Metrics struct {
-	opened        [3]atomic.Uint64
-	closed        [3][len(reasons)]atomic.Uint64
-	active        [3]atomic.Int64
-	deliveries    [3][7]atomic.Uint64
-	publishes     [3][2]atomic.Uint64
-	publishErrors [3]atomic.Uint64
-	partialErrors [3]atomic.Uint64
-	ioDurations   [3][connection.IOOperationCount]histogram
-	ioResults     [3][connection.IOOperationCount][3]atomic.Uint64
-	durations     [3]histogram
+	opened            [3]atomic.Uint64
+	closed            [3][len(reasons)]atomic.Uint64
+	active            [3]atomic.Int64
+	deliveries        [3][7]atomic.Uint64
+	publishes         [3][2]atomic.Uint64
+	publishErrors     [3]atomic.Uint64
+	partialErrors     [3]atomic.Uint64
+	ioDurations       [3][connection.IOOperationCount]histogram
+	ioResults         [3][connection.IOOperationCount][3]atomic.Uint64
+	durations         [3]histogram
+	reloads           [2]atomic.Uint64
+	lastReloadSuccess atomic.Uint64
+	lastReloadUnix    atomic.Int64
 }
 
 var _ domain.Observer = (*Metrics)(nil)
@@ -122,6 +126,18 @@ func (m *Metrics) DeliveryCompleted(d domain.DeliveryMode, s domain.DeliveryStat
 func (m *Metrics) PublishFailed(d domain.DeliveryMode) { m.publishErrors[mode(d)].Add(1) }
 
 func (m *Metrics) PublishPartialFailure(d domain.DeliveryMode) { m.partialErrors[mode(d)].Add(1) }
+
+// ReloadCompleted records the outcome and timestamp of a live credential or TLS reload.
+func (m *Metrics) ReloadCompleted(ok bool) {
+	m.lastReloadUnix.Store(time.Now().Unix())
+	if ok {
+		m.reloads[1].Add(1)
+		m.lastReloadSuccess.Store(1)
+		return
+	}
+	m.reloads[0].Add(1)
+	m.lastReloadSuccess.Store(0)
+}
 
 // ObserveIO records only bounded labels, never an error string or payload.
 func (m *Metrics) ObserveIO(t domain.Transport, op connection.IOOperation, elapsed time.Duration, err error) {
@@ -219,6 +235,13 @@ func (m *Metrics) write(w io.Writer, sources Sources) {
 	for i, d := range modes {
 		p("ackrelay_publish_partial_errors_total{mode=%q} %d\n", d, m.partialErrors[i].Load())
 	}
+	meta("reloads_total", "counter", "Live TLS and credential reload attempts by outcome.")
+	p("ackrelay_reloads_total{outcome=\"success\"} %d\n", m.reloads[1].Load())
+	p("ackrelay_reloads_total{outcome=\"error\"} %d\n", m.reloads[0].Load())
+	meta("last_reload_success", "gauge", "Whether the last live reload succeeded (1) or failed or has not run (0).")
+	p("ackrelay_last_reload_success %d\n", m.lastReloadSuccess.Load())
+	meta("last_reload_timestamp_seconds", "gauge", "Unix timestamp in seconds of the last live reload attempt, or 0 if none.")
+	p("ackrelay_last_reload_timestamp_seconds %d\n", m.lastReloadUnix.Load())
 	meta("transport_io_total", "counter", "Completed transport writes and heartbeat operations by outcome.")
 	for i, t := range transports {
 		for op := connection.IOWrite; op < connection.IOOperationCount; op++ {
@@ -307,6 +330,7 @@ func (m *Metrics) write(w io.Writer, sources Sources) {
 	if sources.Tickets != nil {
 		s := sources.Tickets.Stats()
 		gauge("ticket_replay_entries", "Retained consumed ticket nonces (purged lazily).", s.Consumed)
+		gauge("ticket_revocation_entries", "Retained active ticket revocation watermarks (purged lazily).", s.Revocations)
 		gauge("ticket_retired_keys", "Retired signing key IDs.", s.Retired)
 		meta("ticket_verified_total", "counter", "Successful ticket verifications.")
 		p("ackrelay_ticket_verified_total %d\n", s.Verified)
@@ -314,7 +338,7 @@ func (m *Metrics) write(w io.Writer, sources Sources) {
 		for _, v := range []struct {
 			name string
 			n    uint64
-		}{{"invalid", s.RejectedInvalid}, {"expired", s.RejectedExpired}, {"replay", s.RejectedReplay}, {"capacity", s.RejectedCapacity}} {
+		}{{"invalid", s.RejectedInvalid}, {"expired", s.RejectedExpired}, {"replay", s.RejectedReplay}, {"revoked", s.RejectedRevoked}, {"capacity", s.RejectedCapacity}} {
 			p("ackrelay_ticket_rejected_total{reason=%q} %d\n", v.name, v.n)
 		}
 	}
@@ -352,6 +376,12 @@ func (m *Metrics) write(w io.Writer, sources Sources) {
 				p("ackrelay_handshake_results_total{transport=%q,result=%q} %d\n", x.name, connection.HandshakeResult(i).String(), n)
 			}
 		}
+	}
+	if sources.WSAuth != nil {
+		s := sources.WSAuth()
+		meta("ws_auth_total", "counter", "Authenticated WebSocket handshakes by credential delivery method.")
+		p("ackrelay_ws_auth_total{method=\"query\"} %d\n", s.Query)
+		p("ackrelay_ws_auth_total{method=\"hello\"} %d\n", s.Hello)
 	}
 	if len(sources.Listeners) > 0 {
 		type entry struct {

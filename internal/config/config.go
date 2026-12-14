@@ -11,6 +11,7 @@ import (
 	"github.com/tomasmaciej/ackrelay/internal/delivery/connection"
 	"github.com/tomasmaciej/ackrelay/internal/dispatch"
 	"github.com/tomasmaciej/ackrelay/internal/registry"
+	"github.com/tomasmaciej/ackrelay/internal/security"
 	"github.com/tomasmaciej/ackrelay/internal/security/ticket"
 	frame "github.com/tomasmaciej/ackrelay/pkg/protocol/tcp"
 )
@@ -19,28 +20,24 @@ type Endpoint struct {
 	Addr              string
 	Insecure          bool
 	CertFile, KeyFile string
+	ClientCAFile      string
 }
 
 func (e Endpoint) TLS() (*tls.Config, error) {
-	if e.Insecure {
-		if e.CertFile != "" || e.KeyFile != "" {
-			return nil, fmt.Errorf("insecure endpoint cannot specify TLS files")
-		}
-		return nil, nil
-	}
-	cert, err := tls.LoadX509KeyPair(e.CertFile, e.KeyFile)
-	if err != nil {
-		return nil, err
-	}
-	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}, nil
+	tc, _, err := e.TLSReloader()
+	return tc, err
 }
 
 type Config struct {
 	GRPC, HTTP, TCP                                                     Endpoint
 	AdminAddr                                                           string
 	WebSocketEnabled, TCPEnabled, MetricsEnabled                        bool
+	WSAllowQueryTicket                                                  bool
 	ServiceToken                                                        string
+	ServiceTokens                                                       []string
+	ServiceTokenFile                                                    string
 	Keys                                                                ticket.KeySet
+	TicketKeysFile                                                      string
 	Ticket                                                              ticket.Config
 	ACK                                                                 ack.Config
 	Registry                                                            registry.Config
@@ -83,6 +80,7 @@ func Defaults() Config {
 		TCP:                       Endpoint{Addr: "127.0.0.1:9000"},
 		AdminAddr:                 "127.0.0.1:9090",
 		WebSocketEnabled:          true,
+		WSAllowQueryTicket:        true,
 		MetricsEnabled:            true,
 		Ticket:                    ticket.DefaultConfig(),
 		ACK:                       ack.DefaultConfig(),
@@ -116,4 +114,22 @@ func (c Config) RingBudgetBytes() int {
 		return c.EgressBudgetBytes / 2
 	}
 	return c.EgressRingBudgetBytes
+}
+
+// EffectiveServiceTokens returns the validated set of active gRPC service tokens.
+// ServiceToken and ServiceTokens cannot be combined simultaneously.
+func (c Config) EffectiveServiceTokens() ([]string, error) {
+	if c.ServiceToken != "" && len(c.ServiceTokens) > 0 {
+		return nil, fmt.Errorf("cannot combine service_token with service_tokens")
+	}
+	var tokens []string
+	if c.ServiceToken != "" {
+		tokens = []string{c.ServiceToken}
+	} else if len(c.ServiceTokens) > 0 {
+		tokens = append([]string(nil), c.ServiceTokens...)
+	}
+	if err := security.ValidateServiceTokens(tokens); err != nil {
+		return nil, err
+	}
+	return tokens, nil
 }

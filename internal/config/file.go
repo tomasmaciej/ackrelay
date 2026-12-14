@@ -8,6 +8,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -21,11 +22,13 @@ const (
 	booleanValue
 	originsValue
 	keysValue
+	tokensValue
 )
 
 type fileValue struct {
 	kind valueKind
 	text string
+	list []string
 }
 
 // LoadFile applies defaults, an optional JSON file, then environment overrides.
@@ -160,6 +163,18 @@ func decodeValue(key string, raw json.RawMessage) (fileValue, error) {
 			}
 		}
 		return fileValue{kind: originsValue, text: strings.Join(origins, ",")}, nil
+	}
+	if key == "GRPC_SERVICE_TOKENS" {
+		var tokens []string
+		if len(raw) == 0 || raw[0] != '[' || json.Unmarshal(raw, &tokens) != nil {
+			return bad()
+		}
+		for _, tok := range tokens {
+			if tok == "" || strings.IndexFunc(tok, unicode.IsSpace) >= 0 {
+				return bad()
+			}
+		}
+		return fileValue{kind: tokensValue, list: tokens}, nil
 	}
 	if key == "TICKET_KEYS" {
 		keys, err := object(raw)

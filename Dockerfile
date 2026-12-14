@@ -1,5 +1,5 @@
 # Override with a supported, patched Go release for production builds.
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS build
 
 ENV GOTOOLCHAIN=local
@@ -14,8 +14,12 @@ COPY pkg/ pkg/
 
 ARG TARGETOS
 ARG TARGETARCH
+ARG VERSION=
+ARG REVISION=
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -mod=readonly -trimpath -o /ackrelay ./cmd/ackrelay
+    go build -mod=readonly -trimpath \
+    -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${REVISION}" \
+    -o /ackrelay ./cmd/ackrelay
 
 FROM scratch
 LABEL org.opencontainers.image.title="AckRelay" \

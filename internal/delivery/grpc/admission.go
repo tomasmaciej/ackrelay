@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/tomasmaciej/ackrelay/internal/delivery/connection"
 	"github.com/tomasmaciej/ackrelay/internal/domain"
+	"github.com/tomasmaciej/ackrelay/internal/security"
 	g "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -19,9 +21,28 @@ import (
 
 type leaseKey struct{}
 type rpcGuard struct {
-	hash      [32]byte
+	hashes    atomic.Pointer[[][sha256.Size]byte]
 	admission *connection.RPCAdmission
 	timeout   time.Duration
+}
+
+func hashServiceTokens(tokens []string) ([][sha256.Size]byte, error) {
+	if err := security.ValidateServiceTokens(tokens); err != nil {
+		return nil, domain.ErrInvalidLimits
+	}
+	hashes := make([][sha256.Size]byte, len(tokens))
+	for i, tok := range tokens {
+		hashes[i] = sha256.Sum256([]byte("Bearer " + tok))
+	}
+	return hashes, nil
+}
+
+func (a *rpcGuard) prepareTokens(tokens []string) (func(), error) {
+	hashed, err := hashServiceTokens(tokens)
+	if err != nil {
+		return nil, err
+	}
+	return func() { a.hashes.Store(&hashed) }, nil
 }
 
 func rpcMethod(full string) connection.RPCMethod {
@@ -51,7 +72,14 @@ func (a *rpcGuard) tap(ctx context.Context, info *tap.Info) (context.Context, er
 		return ctx, status.Error(codes.Unauthenticated, "unauthorized")
 	}
 	actual := sha256.Sum256([]byte(v[0]))
-	if subtle.ConstantTimeCompare(a.hash[:], actual[:]) != 1 {
+	active := a.hashes.Load()
+	matched := 0
+	if active != nil {
+		for _, expected := range *active {
+			matched |= subtle.ConstantTimeCompare(expected[:], actual[:])
+		}
+	}
+	if matched != 1 {
 		a.admission.RejectAuth(m)
 		return ctx, status.Error(codes.Unauthenticated, "unauthorized")
 	}

@@ -25,17 +25,18 @@ const maxRetiredKeys = 1024
 var encoding = base64.RawURLEncoding.Strict()
 
 type Manager struct {
-	mu                                                                           sync.Mutex
-	cfg                                                                          Config
-	keys                                                                         KeySet
-	replay                                                                       replayCache
-	now                                                                          func() time.Time
-	lastSeen                                                                     time.Time
-	lastElapsed                                                                  time.Duration
-	elapsed                                                                      func() time.Duration
-	epoch                                                                        [32]byte
-	retired                                                                      map[string]time.Time
-	verified, rejectedInvalid, rejectedExpired, rejectedReplay, rejectedCapacity atomic.Uint64
+	mu                                                                                            sync.Mutex
+	cfg                                                                                           Config
+	keys                                                                                          KeySet
+	replay                                                                                        replayCache
+	revocations                                                                                   revocationCache
+	now                                                                                           func() time.Time
+	lastSeen                                                                                      time.Time
+	lastElapsed                                                                                   time.Duration
+	elapsed                                                                                       func() time.Duration
+	epoch                                                                                         [32]byte
+	retired                                                                                       map[string]time.Time
+	verified, rejectedInvalid, rejectedExpired, rejectedReplay, rejectedRevoked, rejectedCapacity atomic.Uint64
 }
 
 func NewManager(cfg Config, keys KeySet) (*Manager, error) {
@@ -47,7 +48,7 @@ func NewManager(cfg Config, keys KeySet) (*Manager, error) {
 		return nil, err
 	}
 	start := time.Now()
-	m := &Manager{cfg: cfg, keys: k, replay: newReplayCache(), now: time.Now, elapsed: func() time.Duration { return time.Since(start) }, retired: make(map[string]time.Time)}
+	m := &Manager{cfg: cfg, keys: k, replay: newReplayCache(), revocations: newRevocationCache(), now: time.Now, elapsed: func() time.Duration { return time.Since(start) }, retired: make(map[string]time.Time)}
 	if _, err := rand.Read(m.epoch[:]); err != nil {
 		return nil, fmt.Errorf("ticket instance entropy: %w", err)
 	}
@@ -188,6 +189,44 @@ func (m *Manager) Mint(userID string, transport domain.Transport, kind domain.Cl
 	return token, c, nil
 }
 
+// MaxIDBytes returns the configured maximum identifier length for tickets.
+func (m *Manager) MaxIDBytes() int { return m.cfg.MaxIDBytes }
+
+// Revoke invalidates all unused tickets previously minted for userID (or for
+// the specific (userID, deviceID) pair when deviceID is non-empty). Tickets
+// minted strictly after Revoke returns remain valid even within the same wall-clock tick.
+func (m *Manager) Revoke(userID, deviceID string) error {
+	if !validText(userID, m.cfg.MaxIDBytes, false) || !validText(deviceID, m.cfg.MaxIDBytes, true) {
+		return domain.ErrInvalidRecipients
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.clock()
+	expires := now.Add(m.cfg.MaxTTL + m.cfg.ClockSkew)
+	if err := m.revocations.revoke(revocationKey{userID: userID, deviceID: deviceID}, now, expires, now, m.cfg.MaxRevocations); err != nil {
+		return err
+	}
+	// Advance the monotonic high-water mark by 1ns so tickets minted after Revoke
+	// always carry IssuedAt > cutoff, even under coarse or frozen clocks.
+	if !m.lastSeen.After(now) {
+		m.lastSeen = now.Add(1)
+	}
+	return nil
+}
+
+// CheckNotRevoked re-checks revocation after a handshake reserves a registry
+// slot, closing the race window between Verify and registry.Disconnect.
+func (m *Manager) CheckNotRevoked(c domain.TicketClaims) error {
+	m.mu.Lock()
+	revoked := m.revocations.isRevoked(c.UserID, c.DeviceID, c.IssuedAt, m.clock())
+	m.mu.Unlock()
+	if revoked {
+		m.rejectedRevoked.Add(1)
+		return domain.ErrTicketRevoked
+	}
+	return nil
+}
+
 // Verify authenticates AND atomically consumes a ticket unless AllowReuse is enabled.
 // Call only once per handshake, after transport-level validation. Never trust client-supplied transport.
 func (m *Manager) Verify(token string, expected domain.Transport) (domain.TicketClaims, error) {
@@ -261,6 +300,9 @@ func (m *Manager) verify(token string, expected domain.Transport, consume bool) 
 	if !now.Before(c.ExpiresAt) {
 		return zero, domain.ErrTicketExpired
 	}
+	if m.revocations.isRevoked(c.UserID, c.DeviceID, c.IssuedAt, now) {
+		return zero, domain.ErrTicketRevoked
+	}
 	if !m.cfg.AllowReuse {
 		if !consume {
 			m.replay.purge(now)
@@ -285,6 +327,8 @@ func (m *Manager) recordRejection(err error) {
 		m.rejectedExpired.Add(1)
 	case errors.Is(err, domain.ErrTicketReplay):
 		m.rejectedReplay.Add(1)
+	case errors.Is(err, domain.ErrTicketRevoked):
+		m.rejectedRevoked.Add(1)
 	case errors.Is(err, domain.ErrCapacity):
 		m.rejectedCapacity.Add(1)
 	default:
@@ -293,22 +337,23 @@ func (m *Manager) recordRejection(err error) {
 }
 
 type Stats struct {
-	Consumed, Retired                                                            int
-	Verified, RejectedInvalid, RejectedExpired, RejectedReplay, RejectedCapacity uint64
+	Consumed, Revocations, Retired                                                                int
+	Verified, RejectedInvalid, RejectedExpired, RejectedReplay, RejectedRevoked, RejectedCapacity uint64
 }
 
 func (m *Manager) Stats() Stats {
 	m.mu.Lock()
-	consumed, retired := len(m.replay.used), len(m.retired)
+	consumed, revocations, retired := len(m.replay.used), len(m.revocations.entries), len(m.retired)
 	m.mu.Unlock()
-	return Stats{Consumed: consumed, Retired: retired, Verified: m.verified.Load(), RejectedInvalid: m.rejectedInvalid.Load(), RejectedExpired: m.rejectedExpired.Load(), RejectedReplay: m.rejectedReplay.Load(), RejectedCapacity: m.rejectedCapacity.Load()}
+	return Stats{Consumed: consumed, Revocations: revocations, Retired: retired, Verified: m.verified.Load(), RejectedInvalid: m.rejectedInvalid.Load(), RejectedExpired: m.rejectedExpired.Load(), RejectedReplay: m.rejectedReplay.Load(), RejectedRevoked: m.rejectedRevoked.Load(), RejectedCapacity: m.rejectedCapacity.Load()}
 }
 
-// PurgeExpired releases expired replay entries. Verify also purges lazily.
+// PurgeExpired releases expired replay and revocation entries. Verify and Revoke also purge lazily.
 func (m *Manager) PurgeExpired() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.replay.purge(m.clock())
+	now := m.clock()
+	return m.replay.purge(now) + m.revocations.purge(now)
 }
 
 // clock is called under mu. Do not resurrect expired credentials after a clock rollback.

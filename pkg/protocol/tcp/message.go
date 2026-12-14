@@ -1,6 +1,7 @@
 package tcp
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -30,7 +31,8 @@ func ReadMessage(r io.Reader, dst proto.Message, maxFrameBytes uint32) error {
 	return nil
 }
 
-// WriteMessage marshals a message and writes one frame. Invalid, empty or
+// WriteMessage marshals a message directly after the four-byte length prefix
+// and writes the complete frame in a single Write call. Invalid, empty or
 // oversized messages are rejected without writing to w. As with WriteFrame,
 // an I/O failure requires discarding the stream. Calls must be serialized if
 // the underlying writer does not support concurrent complete-frame writes.
@@ -39,12 +41,34 @@ func WriteMessage(w io.Writer, message proto.Message, maxFrameBytes uint32) erro
 		return ErrInvalidMessage
 	}
 	size := proto.Size(message)
+	if size < 0 {
+		return ErrInvalidMessage
+	}
+	if size == 0 {
+		return ErrEmptyFrame
+	}
 	if uint64(size) > uint64(maxFrameBytes) || size > math.MaxInt-headerSize {
 		return ErrFrameTooLarge
 	}
-	payload, err := proto.Marshal(message)
+	buf := make([]byte, headerSize, headerSize+size)
+	buf, err := proto.MarshalOptions{}.MarshalAppend(buf, message)
 	if err != nil {
 		return fmt.Errorf("%w: encode protobuf: %w", ErrInvalidMessage, err)
 	}
-	return WriteFrame(w, payload, maxFrameBytes)
+	payloadLen := len(buf) - headerSize
+	if payloadLen == 0 {
+		return ErrEmptyFrame
+	}
+	if uint64(payloadLen) > uint64(maxFrameBytes) {
+		return ErrFrameTooLarge
+	}
+	binary.BigEndian.PutUint32(buf[:headerSize], uint32(payloadLen))
+	n, err := w.Write(buf)
+	if err != nil {
+		return err
+	}
+	if n != len(buf) {
+		return io.ErrShortWrite
+	}
+	return nil
 }

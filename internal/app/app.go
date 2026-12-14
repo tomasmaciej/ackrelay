@@ -30,11 +30,20 @@ import (
 // Run binds every configured endpoint before announcing readiness. It drains
 // publications and closes transports on cancellation or unexpected listener exit.
 func Run(ctx context.Context, c config.Config, log *slog.Logger) error {
-	var lc net.ListenConfig
-	return run(ctx, c, log, func(network, addr string) (net.Listener, error) { return lc.Listen(ctx, network, addr) })
+	return RunWithOptions(ctx, c, log, Options{})
 }
 
-func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(string, string) (net.Listener, error)) (runErr error) {
+// RunWithOptions runs the gateway with optional runtime hooks such as live reload.
+func RunWithOptions(ctx context.Context, c config.Config, log *slog.Logger, opts Options) error {
+	var lc net.ListenConfig
+	return runWithOptions(ctx, c, log, func(network, addr string) (net.Listener, error) { return lc.Listen(ctx, network, addr) }, opts)
+}
+
+func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(string, string) (net.Listener, error)) error {
+	return runWithOptions(ctx, c, log, listen, Options{})
+}
+
+func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, listen func(string, string) (net.Listener, error), opts Options) (runErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -65,6 +74,9 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 	c.Native.IOObserver = metrics
 	c.WebSocket.Session.Budget = budget
 	c.Native.Session.Budget = budget
+	c.Registry.MaxIDBytes = c.Publish.Limits.MaxIDBytes
+	c.WebSocket.Session.MaxIDBytes = c.Publish.Limits.MaxIDBytes
+	c.Native.Session.MaxIDBytes = c.Publish.Limits.MaxIDBytes
 	tracker, err := ack.NewTracker(c.ACK)
 	if err != nil {
 		return err
@@ -84,6 +96,7 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 	if err != nil {
 		return err
 	}
+	service.SetTicketRevoker(tickets)
 	const (
 		starting = iota
 		serving
@@ -93,12 +106,26 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 	health := func() domain.Health {
 		return domain.Health{Ready: state.Load() == serving, ActiveConnections: uint32(reg.Stats().ActiveConnections)}
 	}
-	gtls, err := c.GRPC.TLS()
+	var tlsEndpoints []tlsEndpoint
+	gtls, grpcCert, err := c.GRPC.TLSReloaderWithALPN("h2")
 	if err != nil {
 		return fmt.Errorf("gRPC TLS: %w", err)
 	}
+	if grpcCert != nil {
+		// Always wire GetConfigForClient on TLS gRPC so client CAs can be enabled
+		// or rotated on reload without restarting the listener.
+		gtls.GetConfigForClient = grpcCert.GetConfigForClient
+		tlsEndpoints = append(tlsEndpoints, tlsEndpoint{
+			name:          "grpc",
+			reloader:      grpcCert,
+			allowClientCA: true,
+			selectEP:      func(cfg config.Config) config.Endpoint { return cfg.GRPC },
+			baseEP:        func(b reloadBaseline) endpointBaseline { return b.grpc },
+		})
+	}
 	var rpcStats func() connection.RPCStats
-	gs, err := rpc.New(rpc.Config{ServiceToken: c.ServiceToken, MaxRecvBytes: c.GRPCMaxRecvBytes, MaxSendBytes: c.GRPCMaxSendBytes, MaxConcurrentRPCs: c.GRPCMaxConcurrentRPCs, MaxConcurrentStreams: c.GRPCMaxConcurrentStreams, MethodLimits: c.RPCMethods, RPCMaxDuration: c.GRPCRPCMaxDuration, Connection: c.GRPCConnection, AdmissionStats: &rpcStats, TLS: gtls, Insecure: c.GRPC.Insecure}, service, tickets, health)
+	var prepareTokens func([]string) (func(), error)
+	gs, err := rpc.New(rpc.Config{ServiceToken: c.ServiceToken, ServiceTokens: c.ServiceTokens, MaxRecvBytes: c.GRPCMaxRecvBytes, MaxSendBytes: c.GRPCMaxSendBytes, MaxConcurrentRPCs: c.GRPCMaxConcurrentRPCs, MaxConcurrentStreams: c.GRPCMaxConcurrentStreams, MethodLimits: c.RPCMethods, RPCMaxDuration: c.GRPCRPCMaxDuration, Connection: c.GRPCConnection, AdmissionStats: &rpcStats, PrepareTokens: &prepareTokens, TLS: gtls, Insecure: c.GRPC.Insecure}, service, tickets, health)
 	if err != nil {
 		return err
 	}
@@ -140,7 +167,14 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 	}
 	var public *http.Server
 	if c.WebSocketEnabled {
-		wh, err = ws.New(ws.Config{Connection: c.WebSocket, MaxMessageBytes: c.WSMaxMessageBytes, MaxOutboundMessageBytes: c.WSMaxOutboundMessageBytes, OriginPatterns: c.Origins}, reg, tracker, tickets)
+		wh, err = ws.New(ws.Config{
+			Connection:               c.WebSocket,
+			MaxMessageBytes:          c.WSMaxMessageBytes,
+			MaxOutboundMessageBytes:  c.WSMaxOutboundMessageBytes,
+			MaxHandshakeMessageBytes: max(c.WSMaxMessageBytes, int64(c.Ticket.MaxTokenBytes)+256),
+			OriginPatterns:           c.Origins,
+			DisableQueryTicket:       !c.WSAllowQueryTicket,
+		}, reg, tracker, tickets)
 		if err != nil {
 			return err
 		}
@@ -154,9 +188,18 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 		// The public WebSocket endpoint uses HTTP/1.1 upgrade, not HTTP/2 streams.
 		public.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){}
 		defer public.Close()
-		public.TLSConfig, err = c.HTTP.TLS()
+		var httpCert *config.CertReloader
+		public.TLSConfig, httpCert, err = c.HTTP.TLSReloader()
 		if err != nil {
 			return fmt.Errorf("HTTP TLS: %w", err)
+		}
+		if httpCert != nil {
+			tlsEndpoints = append(tlsEndpoints, tlsEndpoint{
+				name:     "http",
+				reloader: httpCert,
+				selectEP: func(cfg config.Config) config.Endpoint { return cfg.HTTP },
+				baseEP:   func(b reloadBaseline) endpointBaseline { return b.http },
+			})
 		}
 		if err = bind("websocket", c.HTTP.Addr, c.WebSocket.MaxConnections, c.WebSocket.MaxHandshakes, c.WebSocket.MaxInboundBytesPerSecond, c.WebSocket.InboundByteBurst, c.WSSources, traffic, func(l net.Listener) error {
 			if c.HTTP.Insecure {
@@ -168,9 +211,17 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 		}
 	}
 	if c.TCPEnabled {
-		tc, e := c.TCP.TLS()
+		tc, tcpCert, e := c.TCP.TLSReloader()
 		if e != nil {
 			return fmt.Errorf("TCP TLS: %w", e)
+		}
+		if tcpCert != nil {
+			tlsEndpoints = append(tlsEndpoints, tlsEndpoint{
+				name:     "tcp",
+				reloader: tcpCert,
+				selectEP: func(cfg config.Config) config.Endpoint { return cfg.TCP },
+				baseEP:   func(b reloadBaseline) endpointBaseline { return b.tcp },
+			})
 		}
 		ts, err = tcp.New(tcp.Config{Connection: c.Native, MaxFrameBytes: c.TCPMaxFrameBytes, MaxInboundFrameBytes: c.TCPMaxInboundFrameBytes, MaxHandshakeFrameBytes: uint32(c.Ticket.MaxTokenBytes + 64), TLS: tc, Insecure: c.TCP.Insecure}, reg, tracker, tickets)
 		if err != nil {
@@ -193,6 +244,7 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 	sources := observability.Sources{Registry: reg, Tracker: tracker, Dispatch: service, Egress: budget, Tickets: tickets, RPC: rpcStats, Traffic: traffic, Listeners: make(map[string]func() connection.ListenerStats)}
 	if wh != nil {
 		sources.WebSocket = wh.AdmissionStats
+		sources.WSAuth = wh.AuthStats
 	}
 	if ts != nil {
 		sources.TCP = ts.AdmissionStats
@@ -213,6 +265,15 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	reloader := &gatewayReloader{
+		baseline:      newReloadBaseline(c),
+		loadConfig:    opts.LoadConfig,
+		tlsEndpoints:  tlsEndpoints,
+		tickets:       tickets,
+		prepareTokens: prepareTokens,
+		metrics:       metrics,
+		log:           log,
+	}
 	results := make(chan error, len(runners))
 	var stopping atomic.Bool
 	for _, r := range runners {
@@ -228,13 +289,72 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 		}(r)
 	}
 	if ctx.Err() == nil && state.CompareAndSwap(starting, serving) {
-		log.Info("gateway ready")
+		log.Info("gateway ready", "grpc_mtls", c.GRPC.ClientCAFile != "")
 	}
+	bgCtx, cancelBg := context.WithCancel(context.Background())
+	defer cancelBg()
+
+	// Periodically purge expired ticket replay and revocation entries so gauges
+	// stay accurate even during idle periods.
+	purgeInterval := min(max(c.Ticket.DefaultTTL, time.Second), time.Minute)
+	purgeDone := make(chan struct{})
+	go func() {
+		defer close(purgeDone)
+		ticker := time.NewTicker(purgeInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				tickets.PurgeExpired()
+			}
+		}
+	}()
+
+	// Run reloads asynchronously on a dedicated coalescing worker so slow
+	// filesystem I/O never delays SIGTERM handling or listener failure detection.
+	var reloadDone chan struct{}
+	if opts.Reload != nil {
+		reloadDone = make(chan struct{})
+		go func() {
+			defer close(reloadDone)
+			for {
+				select {
+				case <-bgCtx.Done():
+					return
+				case _, ok := <-opts.Reload:
+					if !ok {
+						return
+					}
+					if bgCtx.Err() != nil || ctx.Err() != nil {
+						return
+					}
+					res, reloadErr := reloader.Reload(bgCtx)
+					if reloadErr != nil && (bgCtx.Err() != nil || ctx.Err() != nil) {
+						return
+					}
+					if reloadErr != nil {
+						log.Error("gateway reload failed", "error", reloadErr)
+					} else if opts.LoadConfig != nil {
+						log.Info("gateway reloaded", "grpc_mtls", res.grpcMTLS, "service_tokens", res.serviceTokens, "active_ticket_key", res.activeTicketKey)
+					} else {
+						log.Info("gateway reloaded", "grpc_mtls", res.grpcMTLS)
+					}
+					if opts.OnReload != nil {
+						opts.OnReload(reloadErr)
+					}
+				}
+			}
+		}()
+	}
+
 	var cause error
 	select {
 	case <-ctx.Done():
 	case cause = <-results:
 	}
+	cancelBg()
 	drainStarted = time.Now()
 	stopping.Store(true)
 	state.Store(notReady)
@@ -304,6 +424,12 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 	if e := admin.Shutdown(stopCtx); e != nil {
 		_ = admin.Close()
 		drainErr = errors.Join(drainErr, e)
+	}
+	drainErr = errors.Join(drainErr, waitDone(stopCtx, purgeDone))
+	if reloadDone != nil {
+		reloadWaitCtx, cancelReloadWait := context.WithTimeout(stopCtx, 250*time.Millisecond)
+		_ = waitDone(reloadWaitCtx, reloadDone)
+		cancelReloadWait()
 	}
 	// Join listener goroutines within the remaining shutdown budget. The first
 	// result, if any, was already consumed as the shutdown cause.

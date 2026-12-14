@@ -46,6 +46,10 @@ func (s *Server) handle(ctx context.Context, c net.Conn, admission *connection.A
 	}
 	defer sess.Close(domain.CloseNormal)
 	defer reservation.Cancel()
+	if e := s.tickets.CheckNotRevoked(claims); e != nil {
+		admission.HandshakeFailed(connection.HandshakeAuth)
+		return
+	}
 	if e := reservation.Prepare(); e != nil {
 		admission.HandshakeFailed(connection.HandshakeRegistry)
 		return

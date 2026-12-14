@@ -10,20 +10,21 @@ import (
 )
 
 type Config struct {
-	DefaultTTL, MaxTTL, ClockSkew                   time.Duration
-	MaxTokenBytes, MaxIDBytes, MaxConsumed, MaxKeys int
-	AllowReuse                                      bool // Explicit opt-out of single-use credentials.
+	DefaultTTL, MaxTTL, ClockSkew                                   time.Duration
+	MaxTokenBytes, MaxIDBytes, MaxConsumed, MaxRevocations, MaxKeys int
+	AllowReuse                                                      bool // Explicit opt-out of single-use credentials.
 }
 
 func DefaultConfig() Config {
 	return Config{
-		DefaultTTL:    30 * time.Second,
-		MaxTTL:        5 * time.Minute,
-		ClockSkew:     2 * time.Second,
-		MaxTokenBytes: 8192,
-		MaxIDBytes:    128,
-		MaxConsumed:   100000,
-		MaxKeys:       8,
+		DefaultTTL:     30 * time.Second,
+		MaxTTL:         5 * time.Minute,
+		ClockSkew:      2 * time.Second,
+		MaxTokenBytes:  8192,
+		MaxIDBytes:     128,
+		MaxConsumed:    100000,
+		MaxRevocations: 100000,
+		MaxKeys:        8,
 	}
 }
 
@@ -47,6 +48,8 @@ func (c Config) Validate() error {
 		field = "MaxTokenBytes"
 	case c.MaxConsumed <= 0 || c.MaxConsumed > 1000000:
 		field = "MaxConsumed"
+	case c.MaxRevocations <= 0 || c.MaxRevocations > 1000000:
+		field = "MaxRevocations"
 	case c.MaxKeys <= 0 || c.MaxKeys > 64:
 		field = "MaxKeys"
 	default:

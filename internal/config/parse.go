@@ -19,7 +19,7 @@ func Parse(lookup func(string) (string, bool)) (Config, error) {
 func parseSources(lookup func(string) (string, bool), file map[string]fileValue) (Config, error) {
 	c := Defaults()
 	var err error
-	value := func(k string, kind valueKind) (string, bool) {
+	popFile := func(k string, kind valueKind) (fileValue, bool) {
 		f, found := file[k]
 		if found {
 			delete(file, k)
@@ -27,6 +27,10 @@ func parseSources(lookup func(string) (string, bool), file map[string]fileValue)
 				err = fmt.Errorf("configuration file: invalid type for %s", k)
 			}
 		}
+		return f, found
+	}
+	value := func(k string, kind valueKind) (string, bool) {
+		f, found := popFile(k, kind)
 		if v, ok := lookup(k); ok {
 			return v, true
 		}
@@ -80,12 +84,67 @@ func parseSources(lookup func(string) (string, bool), file map[string]fileValue)
 		str(k+"_TLS_KEY_FILE", &p.KeyFile)
 	}
 	endpoint("GRPC", &c.GRPC)
+	str("GRPC_TLS_CLIENT_CA_FILE", &c.GRPC.ClientCAFile)
 	endpoint("HTTP", &c.HTTP)
 	endpoint("TCP", &c.TCP)
 	str("ADMIN_ADDR", &c.AdminAddr)
-	str("GRPC_SERVICE_TOKEN", &c.ServiceToken)
+
+	// Service token sources: environment overrides the entire JSON token group,
+	// and within the active layer at most one of token / tokens / token_file may be set.
+	fTok, _ := popFile("GRPC_SERVICE_TOKEN", stringValue)
+	fToks, _ := popFile("GRPC_SERVICE_TOKENS", tokensValue)
+	fTokFile, _ := popFile("GRPC_SERVICE_TOKEN_FILE", stringValue)
+	eTok, hasETok := lookup("GRPC_SERVICE_TOKEN")
+	eToks, hasEToks := lookup("GRPC_SERVICE_TOKENS")
+	eTokFile, hasETokFile := lookup("GRPC_SERVICE_TOKEN_FILE")
+	if hasETok || hasEToks || hasETokFile {
+		count := 0
+		if hasETok && eTok != "" {
+			count++
+		}
+		if hasEToks && len(strings.Fields(eToks)) > 0 {
+			count++
+		}
+		if hasETokFile && eTokFile != "" {
+			count++
+		}
+		if count > 1 {
+			return c, fmt.Errorf("GRPC_SERVICE_TOKEN: specify only one of GRPC_SERVICE_TOKEN, GRPC_SERVICE_TOKENS or GRPC_SERVICE_TOKEN_FILE")
+		}
+		c.ServiceToken = eTok
+		if hasEToks {
+			c.ServiceTokens = strings.Fields(eToks)
+		}
+		c.ServiceTokenFile = eTokFile
+	} else {
+		count := 0
+		if fTok.text != "" {
+			count++
+		}
+		if len(fToks.list) > 0 {
+			count++
+		}
+		if fTokFile.text != "" {
+			count++
+		}
+		if count > 1 {
+			return c, fmt.Errorf("configuration file: specify only one of grpc.service_token, grpc.service_tokens or grpc.service_token_file")
+		}
+		c.ServiceToken = fTok.text
+		c.ServiceTokens = append([]string(nil), fToks.list...)
+		c.ServiceTokenFile = fTokFile.text
+	}
+	if c.ServiceTokenFile != "" {
+		tokens, e := loadServiceTokensFile(c.ServiceTokenFile)
+		if e != nil {
+			return c, e
+		}
+		c.ServiceTokens = tokens
+	}
+
 	str("LOG_LEVEL", &c.LogLevel)
 	boolean("WS_ENABLED", &c.WebSocketEnabled)
+	boolean("WS_ALLOW_QUERY_TICKET", &c.WSAllowQueryTicket)
 	boolean("TCP_ENABLED", &c.TCPEnabled)
 	boolean("METRICS_ENABLED", &c.MetricsEnabled)
 	var origins string
@@ -97,13 +156,53 @@ func parseSources(lookup func(string) (string, bool), file map[string]fileValue)
 			c.Origins = append(c.Origins, v)
 		}
 	}
-	var keys string
-	if v, ok := value("TICKET_KEYS", keysValue); ok {
-		keys = v
-	}
+
+	// Ticket key sources: environment overrides the JSON ticket key group.
+	// TICKET_KEYS_FILE cannot be combined with inline keys or active_key in the same layer.
+	fKeys, _ := popFile("TICKET_KEYS", keysValue)
+	fActive, hasFActive := popFile("TICKET_ACTIVE_KEY", stringValue)
+	fKeysFile, _ := popFile("TICKET_KEYS_FILE", stringValue)
+	eKeys, hasEKeys := lookup("TICKET_KEYS")
+	eActive, hasEActive := lookup("TICKET_ACTIVE_KEY")
+	eKeysFile, hasEKeysFile := lookup("TICKET_KEYS_FILE")
+
 	c.Keys = ticket.KeySet{ActiveID: "primary", Keys: map[string][]byte{}}
-	str("TICKET_ACTIVE_KEY", &c.Keys.ActiveID)
-	if keys != "" {
+	var keys string
+	if hasEKeys || hasEKeysFile {
+		if hasEKeysFile && eKeysFile != "" {
+			if (hasEKeys && eKeys != "") || (hasEActive && eActive != "") {
+				return c, fmt.Errorf("TICKET_KEYS_FILE: cannot combine with TICKET_KEYS or TICKET_ACTIVE_KEY")
+			}
+			c.TicketKeysFile = eKeysFile
+		} else {
+			keys = eKeys
+			if hasEActive {
+				c.Keys.ActiveID = eActive
+			} else if hasFActive && fActive.text != "" {
+				c.Keys.ActiveID = fActive.text
+			}
+		}
+	} else if fKeysFile.text != "" {
+		if fKeys.text != "" || (hasFActive && fActive.text != "") || (hasEActive && eActive != "") {
+			return c, fmt.Errorf("TICKET_KEYS_FILE: cannot combine with TICKET_KEYS or TICKET_ACTIVE_KEY")
+		}
+		c.TicketKeysFile = fKeysFile.text
+	} else {
+		keys = fKeys.text
+		if hasEActive {
+			c.Keys.ActiveID = eActive
+		} else if hasFActive && fActive.text != "" {
+			c.Keys.ActiveID = fActive.text
+		}
+	}
+
+	if c.TicketKeysFile != "" {
+		ks, e := loadTicketKeysFile(c.TicketKeysFile)
+		if e != nil {
+			return c, e
+		}
+		c.Keys = ks
+	} else if keys != "" {
 		for _, part := range strings.Split(keys, ",") {
 			id, raw, ok := strings.Cut(part, ":")
 			b, e := base64.StdEncoding.DecodeString(raw)
@@ -114,12 +213,14 @@ func parseSources(lookup func(string) (string, bool), file map[string]fileValue)
 			c.Keys.Keys[id] = b
 		}
 	}
+
 	duration("TICKET_DEFAULT_TTL", &c.Ticket.DefaultTTL)
 	duration("TICKET_MAX_TTL", &c.Ticket.MaxTTL)
 	duration("TICKET_CLOCK_SKEW", &c.Ticket.ClockSkew)
 	integer("TICKET_MAX_TOKEN_BYTES", &c.Ticket.MaxTokenBytes)
 	integer("TICKET_MAX_ID_BYTES", &c.Ticket.MaxIDBytes)
 	integer("TICKET_MAX_CONSUMED", &c.Ticket.MaxConsumed)
+	integer("TICKET_MAX_REVOCATIONS", &c.Ticket.MaxRevocations)
 	integer("TICKET_MAX_KEYS", &c.Ticket.MaxKeys)
 	boolean("TICKET_ALLOW_REUSE", &c.Ticket.AllowReuse)
 	integer("ACK_MAX_ATTEMPTS", &c.ACK.MaxAttempts)
@@ -219,5 +320,9 @@ func parseSources(lookup func(string) (string, bool), file map[string]fileValue)
 	for k := range file {
 		return c, fmt.Errorf("configuration file: unknown field %s", k)
 	}
+	// Propagate MaxIDBytes before Validate() so -check-config and runtime agree.
+	c.Registry.MaxIDBytes = c.Publish.Limits.MaxIDBytes
+	c.WebSocket.Session.MaxIDBytes = c.Publish.Limits.MaxIDBytes
+	c.Native.Session.MaxIDBytes = c.Publish.Limits.MaxIDBytes
 	return c, c.Validate()
 }

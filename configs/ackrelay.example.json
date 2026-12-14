@@ -4,7 +4,10 @@
     "insecure": false,
     "tls_cert_file": "certs/server.crt",
     "tls_key_file": "certs/server.key",
+    "tls_client_ca_file": "",
     "service_token": "",
+    "service_tokens": [],
+    "service_token_file": "",
     "max_recv_bytes": 1048576,
     "max_send_bytes": 2097152,
     "max_connections": 8,
@@ -38,6 +41,7 @@
   },
   "websocket": {
     "enabled": true,
+    "allow_query_ticket": true,
     "origins": [],
     "max_message_bytes": 4096,
     "max_connections": 10000,
@@ -94,12 +98,14 @@
   "ticket": {
     "active_key": "primary",
     "keys": {},
+    "keys_file": "",
     "default_ttl": "30s",
     "max_ttl": "5m",
     "clock_skew": "2s",
     "max_token_bytes": 8192,
     "max_id_bytes": 128,
     "max_consumed": 100000,
+    "max_revocations": 100000,
     "max_keys": 8,
     "allow_reuse": false
   },

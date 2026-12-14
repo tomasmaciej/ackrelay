@@ -48,7 +48,7 @@ jobs:
               code=false
               while IFS= read -r -d '' path; do
                 case "$path" in
-                  README.md|CONTRIBUTING.md|SECURITY.md) ;;
+                  README.md|CONTRIBUTING.md|SECURITY.md|CHANGELOG.md|docs/*.md) ;;
                   *) code=true; break ;;
                 esac
               done < "$RUNNER_TEMP/changed-files"

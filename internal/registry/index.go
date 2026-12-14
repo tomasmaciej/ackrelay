@@ -50,7 +50,7 @@ func (r *Registry) matchesLocked(t domain.Target) []*entry {
 
 // Resolve returns a point-in-time registry membership snapshot.
 func (r *Registry) Resolve(t domain.Target) ([]domain.Session, error) {
-	if err := t.Validate(domain.DefaultLimits()); err != nil {
+	if err := t.Validate(r.limits); err != nil {
 		return nil, err
 	}
 	r.mu.RLock()
@@ -72,7 +72,7 @@ func (r *Registry) Resolve(t domain.Target) ([]domain.Session, error) {
 // is enforced while taking the snapshot, before building the routing graph.
 func (r *Registry) ResolveMany(targets []domain.Target, maxMatches int) ([][]domain.Session, error) {
 	for _, t := range targets {
-		if err := t.Validate(domain.DefaultLimits()); err != nil {
+		if err := t.Validate(r.limits); err != nil {
 			return nil, err
 		}
 	}

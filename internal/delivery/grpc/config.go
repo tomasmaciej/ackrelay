@@ -9,6 +9,7 @@ import (
 
 type Config struct {
 	ServiceToken                            string
+	ServiceTokens                           []string
 	MaxRecvBytes, MaxSendBytes              int
 	MaxConcurrentRPCs, MaxConcurrentStreams int
 	MethodLimits                            connection.RPCLimits
@@ -16,8 +17,12 @@ type Config struct {
 	Connection                              connection.RPCConnectionConfig
 	// AdmissionStats, if set, receives a snapshot function before New returns.
 	AdmissionStats *func() connection.RPCStats
-	TLS            *tls.Config
-	Insecure       bool
+	// PrepareTokens, if set, receives a two-phase token reloader before New returns.
+	// Calling the returned prepare function validates and hashes the new tokens;
+	// invoking its apply callback atomically activates them without dropping connections.
+	PrepareTokens *func([]string) (func(), error)
+	TLS           *tls.Config
+	Insecure      bool
 }
 
 func DefaultConfig() Config {

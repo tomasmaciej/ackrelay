@@ -28,7 +28,7 @@ func New(info domain.SessionInfo, cfg Config) (*Session, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if err := info.Validate(domain.DefaultLimits()); err != nil {
+	if err := info.Validate(cfg.limits()); err != nil {
 		return nil, err
 	}
 	if info.ConnectedAt.IsZero() {

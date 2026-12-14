@@ -14,6 +14,7 @@ var (
 	ErrTicketExpired       = errors.New("ticket expired")
 	ErrTicketInvalid       = errors.New("ticket invalid")
 	ErrTicketReplay        = errors.New("ticket already used")
+	ErrTicketRevoked       = errors.New("ticket revoked")
 	ErrConnectionClosed    = errors.New("connection closed")
 	ErrSlowClient          = errors.New("slow client")
 	ErrFrameTooLarge       = errors.New("frame too large")

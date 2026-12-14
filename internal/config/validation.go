@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/tomasmaciej/ackrelay/internal/delivery/connection"
-	"github.com/tomasmaciej/ackrelay/internal/domain"
 	"github.com/tomasmaciej/ackrelay/internal/security"
 )
 
@@ -16,20 +15,23 @@ func (c Config) Validate() error {
 	if !c.WebSocketEnabled && !c.TCPEnabled {
 		return fmt.Errorf("enable at least one client transport")
 	}
-	if !security.ValidServiceToken(c.ServiceToken) {
-		return fmt.Errorf("GRPC_SERVICE_TOKEN: expected %d to %d printable ASCII bytes without whitespace", security.MinServiceTokenBytes, security.MaxServiceTokenBytes)
+	if _, err := c.EffectiveServiceTokens(); err != nil {
+		return fmt.Errorf("GRPC_SERVICE_TOKEN: %w", err)
 	}
 	check := func(name string, e Endpoint) error {
 		if err := validateAddress(e.Addr); err != nil {
 			return fmt.Errorf("%s_ADDR: %w", name, err)
 		}
-		if e.Insecure && (e.CertFile != "" || e.KeyFile != "") || !e.Insecure && (e.CertFile == "" || e.KeyFile == "") {
+		if e.Insecure && (e.CertFile != "" || e.KeyFile != "" || e.ClientCAFile != "") || !e.Insecure && (e.CertFile == "" || e.KeyFile == "") {
 			return fmt.Errorf("%s: choose explicit insecure mode or TLS certificate and key", name)
 		}
 		return nil
 	}
 	if err := check("GRPC", c.GRPC); err != nil {
 		return err
+	}
+	if c.HTTP.ClientCAFile != "" || c.TCP.ClientCAFile != "" {
+		return fmt.Errorf("TLS client CA is only supported on the gRPC endpoint")
 	}
 	if c.WebSocketEnabled {
 		if err := check("HTTP", c.HTTP); err != nil {
@@ -74,7 +76,7 @@ func (c Config) Validate() error {
 	if c.Ticket.MaxIDBytes > c.Publish.Limits.MaxIDBytes {
 		return fmt.Errorf("TICKET_MAX_ID_BYTES exceeds PUBLISH_MAX_ID_BYTES")
 	}
-	if c.Publish.Limits.MaxAckTimeout > c.ACK.MaxTimeout || c.Publish.Limits.MaxIDBytes > c.ACK.MaxIDBytes || c.Ticket.MaxIDBytes > domain.DefaultLimits().MaxIDBytes || c.ACK.MaxIDBytes < 32 || c.Publish.MaxCandidates > c.ACK.MaxSessionsPerAttempt || c.Publish.MaxCandidates > c.ACK.MaxPendingSessions {
+	if c.Publish.Limits.MaxAckTimeout > c.ACK.MaxTimeout || c.Publish.Limits.MaxIDBytes > c.ACK.MaxIDBytes || c.ACK.MaxIDBytes < 32 || c.Publish.MaxCandidates > c.ACK.MaxSessionsPerAttempt || c.Publish.MaxCandidates > c.ACK.MaxPendingSessions {
 		return fmt.Errorf("inconsistent publish, ticket and ACK limits")
 	}
 	// Bound integer fields to the range accepted by Parse before arithmetic.
@@ -122,10 +124,9 @@ func (c Config) Validate() error {
 	}
 	// Include repeated targets, recipient outcomes, presence pages and ticket responses.
 	idBytes := int64(c.Publish.Limits.MaxIDBytes)
-	identityBytes := int64(domain.DefaultLimits().MaxIDBytes)
 	targets := int64(c.Publish.Limits.MaxTargets)
 	recv := max(size+targets*(2*idBytes+32), 4096+2*idBytes+64, 3*int64(c.Ticket.MaxIDBytes)+64)
-	send := max(targets*(2*idBytes+32+64)+64, int64(c.Registry.MaxPageSize)*(2*identityBytes+int64(c.Ticket.MaxIDBytes)+32+64)+4096, int64(c.Ticket.MaxTokenBytes)+64)
+	send := max(targets*(2*idBytes+32+64)+64, int64(c.Registry.MaxPageSize)*(2*idBytes+int64(c.Ticket.MaxIDBytes)+32+64)+4096, int64(c.Ticket.MaxTokenBytes)+64)
 	if c.GRPCMaxRecvBytes <= 0 || c.GRPCMaxRecvBytes > 16<<20 || c.GRPCMaxSendBytes <= 0 || c.GRPCMaxSendBytes > 16<<20 || int64(c.GRPCMaxRecvBytes) < recv || int64(c.GRPCMaxSendBytes) < send {
 		return fmt.Errorf("invalid gRPC message limits")
 	}
@@ -137,7 +138,7 @@ func (c Config) Validate() error {
 		cfg          connection.Config
 		messageBytes int64
 		sources      bool
-	}{{c.WebSocketEnabled, c.WebSocket, max(c.WSMaxMessageBytes, int64(c.HTTPMaxHeaderBytes), int64(c.Ticket.MaxTokenBytes)+64), c.WSSources.Enabled}, {c.TCPEnabled, c.Native, max(int64(c.TCPMaxInboundFrameBytes), int64(c.Ticket.MaxTokenBytes)+64), c.TCPSources.Enabled}} {
+	}{{c.WebSocketEnabled, c.WebSocket, max(c.WSMaxMessageBytes, int64(c.HTTPMaxHeaderBytes), int64(c.Ticket.MaxTokenBytes)+256), c.WSSources.Enabled}, {c.TCPEnabled, c.Native, max(int64(c.TCPMaxInboundFrameBytes), int64(c.Ticket.MaxTokenBytes)+64), c.TCPSources.Enabled}} {
 		if !x.enabled {
 			continue
 		}

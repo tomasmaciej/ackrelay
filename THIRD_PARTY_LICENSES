@@ -4,7 +4,7 @@ AckRelay itself is licensed under the Apache License, Version 2.0 (see LICENSE).
 The following third-party materials retain their own license terms and notices.
 
 This inventory records the dependencies of cmd/ackrelay identified by go list
--deps for Linux amd64 and arm64 with CGO_ENABLED=0, using Go 1.27.4.
+-deps for Linux amd64 and arm64 with CGO_ENABLED=0, using Go 1.27.5.
 It is provided for source-release transparency. It does not assert that every
 listed component is included in the repository or in any particular executable.
 Before distributing binaries or container images, review the actual artifacts,
@@ -37,10 +37,10 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 
 ==============================================================================
-golang.org/x/net v0.62.0
+golang.org/x/net v0.64.0
 ==============================================================================
 
-modules/golang.org/x/net@v0.62.0/LICENSE
+modules/golang.org/x/net@v0.64.0/LICENSE
 ------------------------------------------------------------------------------
 Copyright 2009 The Go Authors.
 
@@ -71,7 +71,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
-modules/golang.org/x/net@v0.62.0/PATENTS
+modules/golang.org/x/net@v0.64.0/PATENTS
 ------------------------------------------------------------------------------
 Additional IP Rights Grant (Patents)
 
@@ -723,7 +723,7 @@ shall terminate as of the date such litigation is filed.
 
 
 ==============================================================================
-Go 1.27.4 - standard library and src/vendor license material
+Go 1.27.5 - standard library and src/vendor license material
 ==============================================================================
 
 go/LICENSE

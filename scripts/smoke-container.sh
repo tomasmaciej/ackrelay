@@ -92,6 +92,25 @@ GRPC_SERVICE_TOKEN="$(openssl rand -hex 32)"
 TICKET_ACTIVE_KEY=primary
 TICKET_KEYS="primary:$(openssl rand -base64 32)"
 export GRPC_SERVICE_TOKEN TICKET_ACTIVE_KEY TICKET_KEYS
+# Verify CLI flags (-version and -check-config) inside the scratch container.
+version_out=$(docker run --rm --platform "$os/$arch" --network none --read-only \
+    --cap-drop ALL --security-opt no-new-privileges:true \
+    "$image_id" -version)
+if [[ $version_out != ackrelay\ * ]]; then
+    echo "Unexpected -version output: $version_out" >&2
+    exit 1
+fi
+check_out=$(docker run --rm --platform "$os/$arch" --network none --read-only \
+    --cap-drop ALL --security-opt no-new-privileges:true \
+    --env GRPC_SERVICE_TOKEN --env TICKET_ACTIVE_KEY --env TICKET_KEYS \
+    --volume "$work_dir/runtime:/etc/ackrelay:ro,Z" \
+    "$image_id" -check-config -config /etc/ackrelay/config.json)
+if [[ $check_out != "configuration valid" ]]; then
+    echo "Unexpected -check-config output: $check_out" >&2
+    exit 1
+fi
+printf 'PASS: CLI -version (%s) and -check-config\n' "$version_out"
+
 # Keep all listeners on loopback, including admin. The probe joins this namespace;
 # no host ports, external networks, extra image or gateway code changes are needed.
 docker create --name "$container" --platform "$os/$arch" --network none --read-only \

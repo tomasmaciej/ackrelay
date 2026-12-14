@@ -18,26 +18,47 @@ func (s *PublishService) admit() error {
 	s.active++
 	return nil
 }
+
 func (s *PublishService) release() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.active--
-	if s.closing && s.active == 0 {
+	if s.closing && s.active == 0 && s.activeDisconnects == 0 {
 		close(s.drained)
 	}
 }
 
-// Close stops admission without cancelling in-flight publications.
+func (s *PublishService) admitDisconnect() (TicketRevoker, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return nil, domain.ErrShuttingDown
+	}
+	s.activeDisconnects++
+	return s.revoker, nil
+}
+
+func (s *PublishService) releaseDisconnect() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.activeDisconnects--
+	if s.closing && s.active == 0 && s.activeDisconnects == 0 {
+		close(s.drained)
+	}
+}
+
+// Close stops admission without cancelling in-flight publications or disconnects.
 func (s *PublishService) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.closing {
 		s.closing = true
-		if s.active == 0 {
+		if s.active == 0 && s.activeDisconnects == 0 {
 			close(s.drained)
 		}
 	}
 }
+
 func (s *PublishService) Wait(ctx context.Context) error {
 	select {
 	case <-s.drained:
