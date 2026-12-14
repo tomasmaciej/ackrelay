@@ -3,7 +3,6 @@ package config
 
 import (
 	"crypto/tls"
-	"fmt"
 	"os"
 	"time"
 
@@ -11,6 +10,7 @@ import (
 	"github.com/tomasmaciej/ackrelay/internal/delivery/connection"
 	"github.com/tomasmaciej/ackrelay/internal/dispatch"
 	"github.com/tomasmaciej/ackrelay/internal/registry"
+	"github.com/tomasmaciej/ackrelay/internal/security"
 	"github.com/tomasmaciej/ackrelay/internal/security/ticket"
 	frame "github.com/tomasmaciej/ackrelay/pkg/protocol/tcp"
 )
@@ -22,17 +22,8 @@ type Endpoint struct {
 }
 
 func (e Endpoint) TLS() (*tls.Config, error) {
-	if e.Insecure {
-		if e.CertFile != "" || e.KeyFile != "" {
-			return nil, fmt.Errorf("insecure endpoint cannot specify TLS files")
-		}
-		return nil, nil
-	}
-	cert, err := tls.LoadX509KeyPair(e.CertFile, e.KeyFile)
-	if err != nil {
-		return nil, err
-	}
-	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}, nil
+	tc, _, err := e.TLSReloader()
+	return tc, err
 }
 
 type Config struct {
@@ -40,7 +31,10 @@ type Config struct {
 	AdminAddr                                                           string
 	WebSocketEnabled, TCPEnabled, MetricsEnabled                        bool
 	ServiceToken                                                        string
+	ServiceTokens                                                       []string
+	ServiceTokenFile                                                    string
 	Keys                                                                ticket.KeySet
+	TicketKeysFile                                                      string
 	Ticket                                                              ticket.Config
 	ACK                                                                 ack.Config
 	Registry                                                            registry.Config
@@ -116,4 +110,17 @@ func (c Config) RingBudgetBytes() int {
 		return c.EgressBudgetBytes / 2
 	}
 	return c.EgressRingBudgetBytes
+}
+
+// EffectiveServiceTokens returns the validated set of active gRPC service tokens.
+func (c Config) EffectiveServiceTokens() ([]string, error) {
+	tokens := make([]string, 0, len(c.ServiceTokens)+1)
+	if c.ServiceToken != "" {
+		tokens = append(tokens, c.ServiceToken)
+	}
+	tokens = append(tokens, c.ServiceTokens...)
+	if err := security.ValidateServiceTokens(tokens); err != nil {
+		return nil, err
+	}
+	return tokens, nil
 }

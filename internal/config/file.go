@@ -21,6 +21,7 @@ const (
 	booleanValue
 	originsValue
 	keysValue
+	tokensValue
 )
 
 type fileValue struct {
@@ -160,6 +161,18 @@ func decodeValue(key string, raw json.RawMessage) (fileValue, error) {
 			}
 		}
 		return fileValue{kind: originsValue, text: strings.Join(origins, ",")}, nil
+	}
+	if key == "GRPC_SERVICE_TOKENS" {
+		var tokens []string
+		if len(raw) == 0 || raw[0] != '[' || json.Unmarshal(raw, &tokens) != nil {
+			return bad()
+		}
+		for _, tok := range tokens {
+			if tok == "" || strings.ContainsAny(tok, " \t\r\n") {
+				return bad()
+			}
+		}
+		return fileValue{kind: tokensValue, text: strings.Join(tokens, " ")}, nil
 	}
 	if key == "TICKET_KEYS" {
 		keys, err := object(raw)

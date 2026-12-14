@@ -35,7 +35,11 @@ func run() int {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: levels[c.LogLevel]}))
 	ctx, cancel := shutdownContext()
 	defer cancel()
-	if e = app.Run(ctx, c, log); e != nil {
+	opts := app.Options{
+		Reload:     reloadSignals(ctx),
+		LoadConfig: func() (config.Config, error) { return config.LoadFile(*path) },
+	}
+	if e = app.RunWithOptions(ctx, c, log, opts); e != nil {
 		log.Error("gateway failed", "error", e)
 		return 1
 	}

@@ -30,11 +30,20 @@ import (
 // Run binds every configured endpoint before announcing readiness. It drains
 // publications and closes transports on cancellation or unexpected listener exit.
 func Run(ctx context.Context, c config.Config, log *slog.Logger) error {
-	var lc net.ListenConfig
-	return run(ctx, c, log, func(network, addr string) (net.Listener, error) { return lc.Listen(ctx, network, addr) })
+	return RunWithOptions(ctx, c, log, Options{})
 }
 
-func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(string, string) (net.Listener, error)) (runErr error) {
+// RunWithOptions runs the gateway with optional runtime hooks such as live reload.
+func RunWithOptions(ctx context.Context, c config.Config, log *slog.Logger, opts Options) error {
+	var lc net.ListenConfig
+	return runWithOptions(ctx, c, log, func(network, addr string) (net.Listener, error) { return lc.Listen(ctx, network, addr) }, opts)
+}
+
+func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(string, string) (net.Listener, error)) error {
+	return runWithOptions(ctx, c, log, listen, Options{})
+}
+
+func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, listen func(string, string) (net.Listener, error), opts Options) (runErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -93,12 +102,17 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 	health := func() domain.Health {
 		return domain.Health{Ready: state.Load() == serving, ActiveConnections: uint32(reg.Stats().ActiveConnections)}
 	}
-	gtls, err := c.GRPC.TLS()
+	var tlsEndpoints []tlsEndpoint
+	gtls, grpcCert, err := c.GRPC.TLSReloader()
 	if err != nil {
 		return fmt.Errorf("gRPC TLS: %w", err)
 	}
+	if grpcCert != nil {
+		tlsEndpoints = append(tlsEndpoints, tlsEndpoint{name: "grpc", reloader: grpcCert, selectEP: func(cfg config.Config) config.Endpoint { return cfg.GRPC }})
+	}
 	var rpcStats func() connection.RPCStats
-	gs, err := rpc.New(rpc.Config{ServiceToken: c.ServiceToken, MaxRecvBytes: c.GRPCMaxRecvBytes, MaxSendBytes: c.GRPCMaxSendBytes, MaxConcurrentRPCs: c.GRPCMaxConcurrentRPCs, MaxConcurrentStreams: c.GRPCMaxConcurrentStreams, MethodLimits: c.RPCMethods, RPCMaxDuration: c.GRPCRPCMaxDuration, Connection: c.GRPCConnection, AdmissionStats: &rpcStats, TLS: gtls, Insecure: c.GRPC.Insecure}, service, tickets, health)
+	var prepareTokens func([]string) (func(), error)
+	gs, err := rpc.New(rpc.Config{ServiceToken: c.ServiceToken, ServiceTokens: c.ServiceTokens, MaxRecvBytes: c.GRPCMaxRecvBytes, MaxSendBytes: c.GRPCMaxSendBytes, MaxConcurrentRPCs: c.GRPCMaxConcurrentRPCs, MaxConcurrentStreams: c.GRPCMaxConcurrentStreams, MethodLimits: c.RPCMethods, RPCMaxDuration: c.GRPCRPCMaxDuration, Connection: c.GRPCConnection, AdmissionStats: &rpcStats, PrepareTokens: &prepareTokens, TLS: gtls, Insecure: c.GRPC.Insecure}, service, tickets, health)
 	if err != nil {
 		return err
 	}
@@ -154,9 +168,13 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 		// The public WebSocket endpoint uses HTTP/1.1 upgrade, not HTTP/2 streams.
 		public.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){}
 		defer public.Close()
-		public.TLSConfig, err = c.HTTP.TLS()
+		var httpCert *config.CertReloader
+		public.TLSConfig, httpCert, err = c.HTTP.TLSReloader()
 		if err != nil {
 			return fmt.Errorf("HTTP TLS: %w", err)
+		}
+		if httpCert != nil {
+			tlsEndpoints = append(tlsEndpoints, tlsEndpoint{name: "http", reloader: httpCert, selectEP: func(cfg config.Config) config.Endpoint { return cfg.HTTP }})
 		}
 		if err = bind("websocket", c.HTTP.Addr, c.WebSocket.MaxConnections, c.WebSocket.MaxHandshakes, c.WebSocket.MaxInboundBytesPerSecond, c.WebSocket.InboundByteBurst, c.WSSources, traffic, func(l net.Listener) error {
 			if c.HTTP.Insecure {
@@ -168,9 +186,12 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 		}
 	}
 	if c.TCPEnabled {
-		tc, e := c.TCP.TLS()
+		tc, tcpCert, e := c.TCP.TLSReloader()
 		if e != nil {
 			return fmt.Errorf("TCP TLS: %w", e)
+		}
+		if tcpCert != nil {
+			tlsEndpoints = append(tlsEndpoints, tlsEndpoint{name: "tcp", reloader: tcpCert, selectEP: func(cfg config.Config) config.Endpoint { return cfg.TCP }})
 		}
 		ts, err = tcp.New(tcp.Config{Connection: c.Native, MaxFrameBytes: c.TCPMaxFrameBytes, MaxInboundFrameBytes: c.TCPMaxInboundFrameBytes, MaxHandshakeFrameBytes: uint32(c.Ticket.MaxTokenBytes + 64), TLS: tc, Insecure: c.TCP.Insecure}, reg, tracker, tickets)
 		if err != nil {
@@ -213,6 +234,15 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	reloader := &gatewayReloader{
+		initial:       c,
+		loadConfig:    opts.LoadConfig,
+		tlsEndpoints:  tlsEndpoints,
+		tickets:       tickets,
+		prepareTokens: prepareTokens,
+		metrics:       metrics,
+		log:           log,
+	}
 	results := make(chan error, len(runners))
 	var stopping atomic.Bool
 	for _, r := range runners {
@@ -231,9 +261,29 @@ func run(ctx context.Context, c config.Config, log *slog.Logger, listen func(str
 		log.Info("gateway ready")
 	}
 	var cause error
-	select {
-	case <-ctx.Done():
-	case cause = <-results:
+	reloadCh := opts.Reload
+loop:
+	for {
+		select {
+		case <-ctx.Done():
+			break loop
+		case cause = <-results:
+			break loop
+		case _, ok := <-reloadCh:
+			if !ok {
+				reloadCh = nil
+				continue
+			}
+			reloadErr := reloader.Reload()
+			if reloadErr != nil {
+				log.Error("gateway reload failed", "error", reloadErr)
+			} else {
+				log.Info("gateway reloaded")
+			}
+			if opts.OnReload != nil {
+				opts.OnReload(reloadErr)
+			}
+		}
 	}
 	drainStarted = time.Now()
 	stopping.Store(true)

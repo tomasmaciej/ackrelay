@@ -1,6 +1,9 @@
 package security
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
 	"net"
 	"strconv"
 	"strings"
@@ -48,6 +51,7 @@ func ValidOrigin(value string) bool {
 const (
 	MinServiceTokenBytes = 32
 	MaxServiceTokenBytes = 1024
+	MaxServiceTokens     = 4
 )
 
 // ValidServiceToken checks the wire-compatible format and length, not the secret's entropy.
@@ -61,4 +65,26 @@ func ValidServiceToken(token string) bool {
 		}
 	}
 	return true
+}
+
+// ValidateServiceTokens checks a non-empty, bounded set of distinct service tokens.
+// Error messages never echo token contents.
+func ValidateServiceTokens(tokens []string) error {
+	if len(tokens) == 0 || len(tokens) > MaxServiceTokens {
+		return errors.New("expected 1 to 4 service tokens")
+	}
+	seen := make([][sha256.Size]byte, 0, len(tokens))
+	for _, tok := range tokens {
+		if !ValidServiceToken(tok) {
+			return errors.New("expected 32 to 1024 printable ASCII bytes without whitespace")
+		}
+		digest := sha256.Sum256([]byte(tok))
+		for _, prev := range seen {
+			if subtle.ConstantTimeCompare(prev[:], digest[:]) == 1 {
+				return errors.New("duplicate service token")
+			}
+		}
+		seen = append(seen, digest)
+	}
+	return nil
 }

@@ -16,8 +16,8 @@ func (c Config) Validate() error {
 	if !c.WebSocketEnabled && !c.TCPEnabled {
 		return fmt.Errorf("enable at least one client transport")
 	}
-	if !security.ValidServiceToken(c.ServiceToken) {
-		return fmt.Errorf("GRPC_SERVICE_TOKEN: expected %d to %d printable ASCII bytes without whitespace", security.MinServiceTokenBytes, security.MaxServiceTokenBytes)
+	if _, err := c.EffectiveServiceTokens(); err != nil {
+		return fmt.Errorf("GRPC_SERVICE_TOKEN: %w", err)
 	}
 	check := func(name string, e Endpoint) error {
 		if err := validateAddress(e.Addr); err != nil {

@@ -84,6 +84,10 @@ func parseSources(lookup func(string) (string, bool), file map[string]fileValue)
 	endpoint("TCP", &c.TCP)
 	str("ADMIN_ADDR", &c.AdminAddr)
 	str("GRPC_SERVICE_TOKEN", &c.ServiceToken)
+	if v, ok := value("GRPC_SERVICE_TOKENS", tokensValue); ok {
+		c.ServiceTokens = strings.Fields(v)
+	}
+	str("GRPC_SERVICE_TOKEN_FILE", &c.ServiceTokenFile)
 	str("LOG_LEVEL", &c.LogLevel)
 	boolean("WS_ENABLED", &c.WebSocketEnabled)
 	boolean("TCP_ENABLED", &c.TCPEnabled)
@@ -101,9 +105,19 @@ func parseSources(lookup func(string) (string, bool), file map[string]fileValue)
 	if v, ok := value("TICKET_KEYS", keysValue); ok {
 		keys = v
 	}
+	str("TICKET_KEYS_FILE", &c.TicketKeysFile)
 	c.Keys = ticket.KeySet{ActiveID: "primary", Keys: map[string][]byte{}}
 	str("TICKET_ACTIVE_KEY", &c.Keys.ActiveID)
-	if keys != "" {
+	if c.TicketKeysFile != "" {
+		if keys != "" {
+			return c, fmt.Errorf("TICKET_KEYS_FILE: cannot combine with inline TICKET_KEYS")
+		}
+		ks, e := loadTicketKeysFile(c.TicketKeysFile)
+		if e != nil {
+			return c, e
+		}
+		c.Keys = ks
+	} else if keys != "" {
 		for _, part := range strings.Split(keys, ",") {
 			id, raw, ok := strings.Cut(part, ":")
 			b, e := base64.StdEncoding.DecodeString(raw)
@@ -113,6 +127,16 @@ func parseSources(lookup func(string) (string, bool), file map[string]fileValue)
 			}
 			c.Keys.Keys[id] = b
 		}
+	}
+	if c.ServiceTokenFile != "" {
+		if c.ServiceToken != "" || len(c.ServiceTokens) > 0 {
+			return c, fmt.Errorf("GRPC_SERVICE_TOKEN_FILE: cannot combine with inline service token")
+		}
+		tokens, e := loadServiceTokensFile(c.ServiceTokenFile)
+		if e != nil {
+			return c, e
+		}
+		c.ServiceTokens = tokens
 	}
 	duration("TICKET_DEFAULT_TTL", &c.Ticket.DefaultTTL)
 	duration("TICKET_MAX_TTL", &c.Ticket.MaxTTL)

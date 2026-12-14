@@ -1,7 +1,6 @@
 package grpc
 
 import (
-	"crypto/sha256"
 	"crypto/tls"
 	"time"
 
@@ -9,7 +8,6 @@ import (
 	"github.com/tomasmaciej/ackrelay/internal/delivery/connection"
 	application "github.com/tomasmaciej/ackrelay/internal/dispatch"
 	"github.com/tomasmaciej/ackrelay/internal/domain"
-	"github.com/tomasmaciej/ackrelay/internal/security"
 	"github.com/tomasmaciej/ackrelay/internal/security/ticket"
 
 	g "google.golang.org/grpc"
@@ -18,7 +16,13 @@ import (
 )
 
 func New(c Config, a *application.PublishService, t *ticket.Manager, h func() domain.Health) (*g.Server, error) {
-	if !security.ValidServiceToken(c.ServiceToken) || c.MaxRecvBytes <= 0 || c.MaxSendBytes <= 0 || a == nil || t == nil || h == nil || (!c.Insecure && c.TLS == nil) || (c.Insecure && c.TLS != nil) {
+	tokens := make([]string, 0, len(c.ServiceTokens)+1)
+	if c.ServiceToken != "" {
+		tokens = append(tokens, c.ServiceToken)
+	}
+	tokens = append(tokens, c.ServiceTokens...)
+	initialHashes, err := hashServiceTokens(tokens)
+	if err != nil || c.MaxRecvBytes <= 0 || c.MaxSendBytes <= 0 || a == nil || t == nil || h == nil || (!c.Insecure && c.TLS == nil) || (c.Insecure && c.TLS != nil) {
 		return nil, domain.ErrInvalidLimits
 	}
 	if c.MaxConcurrentRPCs == 0 {
@@ -49,7 +53,8 @@ func New(c Config, a *application.PublishService, t *ticket.Manager, h func() do
 	if err != nil {
 		return nil, err
 	}
-	guard := &rpcGuard{hash: sha256.Sum256([]byte("Bearer " + c.ServiceToken)), admission: admission, timeout: c.RPCMaxDuration}
+	guard := &rpcGuard{admission: admission, timeout: c.RPCMaxDuration}
+	guard.hashes.Store(&initialHashes)
 	opts := []g.ServerOption{g.MaxRecvMsgSize(c.MaxRecvBytes), g.MaxSendMsgSize(c.MaxSendBytes), g.MaxConcurrentStreams(uint32(min(c.MaxConcurrentRPCs, c.MaxConcurrentStreams))), g.MaxHeaderListSize(32 << 10), g.ConnectionTimeout(5 * time.Second), g.KeepaliveParams(keepalive.ServerParameters{MaxConnectionIdle: c.Connection.IdleTimeout, MaxConnectionAge: c.Connection.MaxAge, MaxConnectionAgeGrace: c.Connection.AgeGrace, Time: c.Connection.KeepaliveInterval, Timeout: c.Connection.KeepaliveTimeout}), g.InTapHandle(guard.tap), g.StatsHandler(guard), g.UnaryInterceptor(guard.unary)}
 
 	if c.TLS != nil {
@@ -63,6 +68,9 @@ func New(c Config, a *application.PublishService, t *ticket.Manager, h func() do
 	srv := g.NewServer(opts...)
 	if c.AdmissionStats != nil {
 		*c.AdmissionStats = admission.Snapshot
+	}
+	if c.PrepareTokens != nil {
+		*c.PrepareTokens = guard.prepareTokens
 	}
 	pb.RegisterNotificationGatewayServiceServer(srv, &Service{app: a, tickets: t, health: h})
 	return srv, nil

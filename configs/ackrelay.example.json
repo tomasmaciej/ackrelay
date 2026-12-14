@@ -5,6 +5,8 @@
     "tls_cert_file": "certs/server.crt",
     "tls_key_file": "certs/server.key",
     "service_token": "",
+    "service_tokens": [],
+    "service_token_file": "",
     "max_recv_bytes": 1048576,
     "max_send_bytes": 2097152,
     "max_connections": 8,
@@ -94,6 +96,7 @@
   "ticket": {
     "active_key": "primary",
     "keys": {},
+    "keys_file": "",
     "default_ttl": "30s",
     "max_ttl": "5m",
     "clock_skew": "2s",
