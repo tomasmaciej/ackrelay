@@ -93,6 +93,7 @@ func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, list
 	if err != nil {
 		return err
 	}
+	service.SetTicketRevoker(tickets)
 	const (
 		starting = iota
 		serving

@@ -10,11 +10,17 @@ import (
 	"github.com/tomasmaciej/ackrelay/internal/registry"
 )
 
+// TicketRevoker invalidates previously minted unused tickets for a user or device.
+type TicketRevoker interface {
+	Revoke(userID, deviceID string) error
+}
+
 type PublishService struct {
 	registry *registry.Registry
 	acks     *ack.Tracker
 	cfg      PublishConfig
 	observer domain.Observer
+	revoker  TicketRevoker
 	mu       sync.Mutex
 	active   int
 	closing  bool
@@ -29,6 +35,14 @@ func NewPublishService(reg *registry.Registry, tracker *ack.Tracker, cfg Publish
 		return nil, err
 	}
 	return &PublishService{registry: reg, acks: tracker, cfg: cfg, observer: observer, drained: make(chan struct{})}, nil
+}
+
+// SetTicketRevoker attaches a ticket revoker invoked on user-wide and
+// device-scoped administrative Disconnect calls.
+func (s *PublishService) SetTicketRevoker(revoker TicketRevoker) {
+	s.mu.Lock()
+	s.revoker = revoker
+	s.mu.Unlock()
 }
 
 // MaxTargets exposes the configured cardinality bound to transport adapters
@@ -50,5 +64,18 @@ func (s *PublishService) Disconnect(target domain.Target) (domain.DisconnectResu
 	if s.closing {
 		return domain.DisconnectResult{}, domain.ErrShuttingDown
 	}
-	return s.registry.Disconnect(target)
+	// Revoke unused tickets before disconnecting active/pending sessions so
+	// concurrent handshakes that already passed Verify are caught by CheckNotRevoked.
+	var revokeErr error
+	if s.revoker != nil && target.SessionID == "" {
+		revokeErr = s.revoker.Revoke(target.UserID, target.DeviceID)
+	}
+	res, err := s.registry.Disconnect(target)
+	if err != nil {
+		return domain.DisconnectResult{}, err
+	}
+	if revokeErr != nil {
+		return domain.DisconnectResult{}, revokeErr
+	}
+	return res, nil
 }

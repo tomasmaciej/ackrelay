@@ -320,6 +320,7 @@ func (m *Metrics) write(w io.Writer, sources Sources) {
 	if sources.Tickets != nil {
 		s := sources.Tickets.Stats()
 		gauge("ticket_replay_entries", "Retained consumed ticket nonces (purged lazily).", s.Consumed)
+		gauge("ticket_revocation_entries", "Retained active ticket revocation watermarks (purged lazily).", s.Revocations)
 		gauge("ticket_retired_keys", "Retired signing key IDs.", s.Retired)
 		meta("ticket_verified_total", "counter", "Successful ticket verifications.")
 		p("ackrelay_ticket_verified_total %d\n", s.Verified)
@@ -327,7 +328,7 @@ func (m *Metrics) write(w io.Writer, sources Sources) {
 		for _, v := range []struct {
 			name string
 			n    uint64
-		}{{"invalid", s.RejectedInvalid}, {"expired", s.RejectedExpired}, {"replay", s.RejectedReplay}, {"capacity", s.RejectedCapacity}} {
+		}{{"invalid", s.RejectedInvalid}, {"expired", s.RejectedExpired}, {"replay", s.RejectedReplay}, {"revoked", s.RejectedRevoked}, {"capacity", s.RejectedCapacity}} {
 			p("ackrelay_ticket_rejected_total{reason=%q} %d\n", v.name, v.n)
 		}
 	}

@@ -142,6 +142,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.Close(domain.CloseNormal)
 	defer reservation.Cancel()
+	if e := h.tickets.CheckNotRevoked(claims); e != nil {
+		admission.HandshakeFailed(connection.HandshakeAuth)
+		p.Close(domain.CloseAdministrative)
+		return
+	}
 	if e := reservation.Prepare(); e != nil {
 		admission.HandshakeFailed(connection.HandshakeRegistry)
 		return
