@@ -86,6 +86,8 @@ jobs:
           [[ $(go env GOHOSTOS)/$(go env GOHOSTARCH) == linux/$ARCH ]]
           image="ackrelay:release-$ARCH"
           docker build --pull --platform "linux/$ARCH" \
+            --build-arg "VERSION=$VERSION" \
+            --build-arg "REVISION=$REVISION" \
             --label "org.opencontainers.image.version=$VERSION" \
             --label "org.opencontainers.image.revision=$REVISION" -t "$image" .
           [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image") == linux/$ARCH ]]
