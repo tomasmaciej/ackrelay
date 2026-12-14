@@ -21,11 +21,15 @@ func requiresClientCAs(auth tls.ClientAuthType) bool {
 }
 
 func New(c Config, a *application.PublishService, t *ticket.Manager, h func() domain.Health) (*g.Server, error) {
-	tokens := make([]string, 0, len(c.ServiceTokens)+1)
-	if c.ServiceToken != "" {
-		tokens = append(tokens, c.ServiceToken)
+	if c.ServiceToken != "" && len(c.ServiceTokens) > 0 {
+		return nil, domain.ErrInvalidLimits
 	}
-	tokens = append(tokens, c.ServiceTokens...)
+	var tokens []string
+	if c.ServiceToken != "" {
+		tokens = []string{c.ServiceToken}
+	} else {
+		tokens = c.ServiceTokens
+	}
 	initialHashes, err := hashServiceTokens(tokens)
 	if err != nil || c.MaxRecvBytes <= 0 || c.MaxSendBytes <= 0 || a == nil || t == nil || h == nil || (!c.Insecure && c.TLS == nil) || (c.Insecure && c.TLS != nil) {
 		return nil, domain.ErrInvalidLimits
@@ -82,6 +86,10 @@ func New(c Config, a *application.PublishService, t *ticket.Manager, h func() do
 				}
 				if requiresClientCAs(cfg.ClientAuth) && cfg.ClientCAs == nil {
 					return nil, domain.ErrInvalidLimits
+				}
+				// Fast path: return pre-built immutable TLS 1.3 h2 configs without cloning.
+				if cfg.MinVersion == tls.VersionTLS13 && slices.Contains(cfg.NextProtos, "h2") {
+					return cfg, nil
 				}
 				next := cfg.Clone()
 				next.MinVersion = tls.VersionTLS13

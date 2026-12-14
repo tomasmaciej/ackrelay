@@ -107,7 +107,7 @@ func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, list
 		return domain.Health{Ready: state.Load() == serving, ActiveConnections: uint32(reg.Stats().ActiveConnections)}
 	}
 	var tlsEndpoints []tlsEndpoint
-	gtls, grpcCert, err := c.GRPC.TLSReloader()
+	gtls, grpcCert, err := c.GRPC.TLSReloaderWithALPN("h2")
 	if err != nil {
 		return fmt.Errorf("gRPC TLS: %w", err)
 	}

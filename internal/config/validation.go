@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/tomasmaciej/ackrelay/internal/delivery/connection"
-	"github.com/tomasmaciej/ackrelay/internal/domain"
 	"github.com/tomasmaciej/ackrelay/internal/security"
 )
 
@@ -77,7 +76,7 @@ func (c Config) Validate() error {
 	if c.Ticket.MaxIDBytes > c.Publish.Limits.MaxIDBytes {
 		return fmt.Errorf("TICKET_MAX_ID_BYTES exceeds PUBLISH_MAX_ID_BYTES")
 	}
-	if c.Publish.Limits.MaxAckTimeout > c.ACK.MaxTimeout || c.Publish.Limits.MaxIDBytes > c.ACK.MaxIDBytes || c.Ticket.MaxIDBytes > domain.DefaultLimits().MaxIDBytes || c.ACK.MaxIDBytes < 32 || c.Publish.MaxCandidates > c.ACK.MaxSessionsPerAttempt || c.Publish.MaxCandidates > c.ACK.MaxPendingSessions {
+	if c.Publish.Limits.MaxAckTimeout > c.ACK.MaxTimeout || c.Publish.Limits.MaxIDBytes > c.ACK.MaxIDBytes || c.ACK.MaxIDBytes < 32 || c.Publish.MaxCandidates > c.ACK.MaxSessionsPerAttempt || c.Publish.MaxCandidates > c.ACK.MaxPendingSessions {
 		return fmt.Errorf("inconsistent publish, ticket and ACK limits")
 	}
 	// Bound integer fields to the range accepted by Parse before arithmetic.

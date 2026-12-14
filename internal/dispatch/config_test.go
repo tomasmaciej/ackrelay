@@ -18,7 +18,7 @@ func TestPublishConfig_Validate(t *testing.T) {
 	}{
 		{"limits", func(c *PublishConfig) { c.Limits.MaxTargets = 0 }},
 		{"id minimum", func(c *PublishConfig) { c.Limits.MaxIDBytes = 31 }},
-		{"id maximum", func(c *PublishConfig) { c.Limits.MaxIDBytes = domain.DefaultLimits().MaxIDBytes + 1 }},
+		{"id maximum", func(c *PublishConfig) { c.Limits.MaxIDBytes = 4097 }},
 		{"zero timeout", func(c *PublishConfig) { c.DefaultAckTimeout = 0 }},
 		{"excess timeout", func(c *PublishConfig) { c.DefaultAckTimeout = c.Limits.MaxAckTimeout + time.Nanosecond }},
 		{"concurrency", func(c *PublishConfig) { c.MaxConcurrentPublishes = 0 }},

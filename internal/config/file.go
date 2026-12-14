@@ -8,6 +8,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -27,6 +28,7 @@ const (
 type fileValue struct {
 	kind valueKind
 	text string
+	list []string
 }
 
 // LoadFile applies defaults, an optional JSON file, then environment overrides.
@@ -168,11 +170,11 @@ func decodeValue(key string, raw json.RawMessage) (fileValue, error) {
 			return bad()
 		}
 		for _, tok := range tokens {
-			if tok == "" || strings.ContainsAny(tok, " \t\r\n") {
+			if tok == "" || strings.IndexFunc(tok, unicode.IsSpace) >= 0 {
 				return bad()
 			}
 		}
-		return fileValue{kind: tokensValue, text: strings.Join(tokens, " ")}, nil
+		return fileValue{kind: tokensValue, list: tokens}, nil
 	}
 	if key == "TICKET_KEYS" {
 		keys, err := object(raw)

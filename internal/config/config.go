@@ -3,6 +3,7 @@ package config
 
 import (
 	"crypto/tls"
+	"fmt"
 	"os"
 	"time"
 
@@ -116,12 +117,17 @@ func (c Config) RingBudgetBytes() int {
 }
 
 // EffectiveServiceTokens returns the validated set of active gRPC service tokens.
+// ServiceToken and ServiceTokens cannot be combined simultaneously.
 func (c Config) EffectiveServiceTokens() ([]string, error) {
-	tokens := make([]string, 0, len(c.ServiceTokens)+1)
-	if c.ServiceToken != "" {
-		tokens = append(tokens, c.ServiceToken)
+	if c.ServiceToken != "" && len(c.ServiceTokens) > 0 {
+		return nil, fmt.Errorf("cannot combine service_token with service_tokens")
 	}
-	tokens = append(tokens, c.ServiceTokens...)
+	var tokens []string
+	if c.ServiceToken != "" {
+		tokens = []string{c.ServiceToken}
+	} else if len(c.ServiceTokens) > 0 {
+		tokens = append([]string(nil), c.ServiceTokens...)
+	}
 	if err := security.ValidateServiceTokens(tokens); err != nil {
 		return nil, err
 	}
