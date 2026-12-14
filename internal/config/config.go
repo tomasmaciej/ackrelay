@@ -19,6 +19,7 @@ type Endpoint struct {
 	Addr              string
 	Insecure          bool
 	CertFile, KeyFile string
+	ClientCAFile      string
 }
 
 func (e Endpoint) TLS() (*tls.Config, error) {

@@ -80,6 +80,7 @@ func parseSources(lookup func(string) (string, bool), file map[string]fileValue)
 		str(k+"_TLS_KEY_FILE", &p.KeyFile)
 	}
 	endpoint("GRPC", &c.GRPC)
+	str("GRPC_TLS_CLIENT_CA_FILE", &c.GRPC.ClientCAFile)
 	endpoint("HTTP", &c.HTTP)
 	endpoint("TCP", &c.TCP)
 	str("ADMIN_ADDR", &c.AdminAddr)

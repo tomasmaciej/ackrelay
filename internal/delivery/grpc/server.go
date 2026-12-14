@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"crypto/tls"
+	"slices"
 	"time"
 
 	pb "github.com/tomasmaciej/ackrelay/api/gen/notification/v1"
@@ -14,6 +15,10 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 )
+
+func requiresClientCAs(auth tls.ClientAuthType) bool {
+	return auth == tls.VerifyClientCertIfGiven || auth == tls.RequireAndVerifyClientCert
+}
 
 func New(c Config, a *application.PublishService, t *ticket.Manager, h func() domain.Health) (*g.Server, error) {
 	tokens := make([]string, 0, len(c.ServiceTokens)+1)
@@ -61,8 +66,31 @@ func New(c Config, a *application.PublishService, t *ticket.Manager, h func() do
 		if c.TLS.MinVersion > tls.VersionTLS13 || (c.TLS.MaxVersion != 0 && c.TLS.MaxVersion < tls.VersionTLS13) {
 			return nil, domain.ErrInvalidLimits
 		}
+		if requiresClientCAs(c.TLS.ClientAuth) && c.TLS.ClientCAs == nil {
+			return nil, domain.ErrInvalidLimits
+		}
 		tc := c.TLS.Clone()
 		tc.MinVersion = tls.VersionTLS13
+		if orig := tc.GetConfigForClient; orig != nil {
+			tc.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				cfg, err := orig(hello)
+				if err != nil || cfg == nil {
+					return cfg, err
+				}
+				if cfg.MinVersion > tls.VersionTLS13 || (cfg.MaxVersion != 0 && cfg.MaxVersion < tls.VersionTLS13) {
+					return nil, domain.ErrInvalidLimits
+				}
+				if requiresClientCAs(cfg.ClientAuth) && cfg.ClientCAs == nil {
+					return nil, domain.ErrInvalidLimits
+				}
+				next := cfg.Clone()
+				next.MinVersion = tls.VersionTLS13
+				if !slices.Contains(next.NextProtos, "h2") {
+					next.NextProtos = append(next.NextProtos, "h2")
+				}
+				return next, nil
+			}
+		}
 		opts = append(opts, g.Creds(credentials.NewTLS(tc)))
 	}
 	srv := g.NewServer(opts...)

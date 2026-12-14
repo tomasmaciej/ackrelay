@@ -4,6 +4,7 @@
     "insecure": false,
     "tls_cert_file": "certs/server.crt",
     "tls_key_file": "certs/server.key",
+    "tls_client_ca_file": "",
     "service_token": "",
     "service_tokens": [],
     "service_token_file": "",

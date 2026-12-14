@@ -2,6 +2,7 @@ package app
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -13,20 +14,26 @@ import (
 
 // Options configures optional runtime hooks such as zero-downtime reload.
 type Options struct {
-	// Reload triggers a live reload of TLS certificates, ticket keys and gRPC
-	// service tokens whenever a signal is received.
+	// Reload triggers a live reload of TLS certificates, client CA bundles,
+	// ticket keys and gRPC service tokens whenever a signal is received.
 	Reload <-chan struct{}
 	// LoadConfig loads the latest validated configuration on reload. When nil,
-	// TLS certificates are reloaded from the initial paths without rotating keys.
+	// TLS materials are reloaded from the initial paths without rotating keys.
 	LoadConfig func() (config.Config, error)
 	// OnReload, if non-nil, is called synchronously after each reload attempt.
 	OnReload func(error)
 }
 
 type tlsEndpoint struct {
-	name     string
-	reloader *config.CertReloader
-	selectEP func(config.Config) config.Endpoint
+	name          string
+	reloader      *config.CertReloader
+	allowClientCA bool
+	selectEP      func(config.Config) config.Endpoint
+}
+
+type tlsMaterial struct {
+	cert      *tls.Certificate
+	clientCAs *x509.CertPool
 }
 
 type gatewayReloader struct {
@@ -40,9 +47,9 @@ type gatewayReloader struct {
 	log           *slog.Logger
 }
 
-// Reload validates and applies updated TLS certificates, gRPC service tokens,
-// and ticket signing keys atomically. If any validation or rotation step fails,
-// all previously active credentials and certificates remain untouched.
+// Reload validates and applies updated TLS certificates, gRPC client CA bundles,
+// gRPC service tokens, and ticket signing keys atomically. If any validation or
+// rotation step fails, all previously active credentials and TLS state remain untouched.
 func (r *gatewayReloader) Reload() (err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -64,15 +71,23 @@ func (r *gatewayReloader) Reload() (err error) {
 		next = loaded
 	}
 
-	// Phase 1a: Load and validate all TLS certificates without mutating state.
-	certs := make([]*tls.Certificate, len(r.tlsEndpoints))
+	// Phase 1a: Load and validate all TLS certificates and optional client CA pools without mutating state.
+	materials := make([]tlsMaterial, len(r.tlsEndpoints))
 	for i, ep := range r.tlsEndpoints {
 		target := ep.selectEP(next)
 		cert, certErr := config.LoadCertificate(target.CertFile, target.KeyFile)
 		if certErr != nil {
 			return fmt.Errorf("reload %s TLS: %w", ep.name, certErr)
 		}
-		certs[i] = cert
+		var clientCAs *x509.CertPool
+		if ep.allowClientCA && target.ClientCAFile != "" {
+			pool, caErr := config.LoadClientCAs(target.ClientCAFile)
+			if caErr != nil {
+				return fmt.Errorf("reload %s client CA: %w", ep.name, caErr)
+			}
+			clientCAs = pool
+		}
+		materials[i] = tlsMaterial{cert: cert, clientCAs: clientCAs}
 	}
 
 	// Phase 1b: Validate and hash gRPC service tokens without mutating state.
@@ -98,7 +113,7 @@ func (r *gatewayReloader) Reload() (err error) {
 
 	// Phase 3: Infallible atomic swaps.
 	for i, ep := range r.tlsEndpoints {
-		ep.reloader.Store(certs[i])
+		ep.reloader.StoreMaterial(materials[i].cert, materials[i].clientCAs)
 	}
 	if applyTokens != nil {
 		applyTokens()

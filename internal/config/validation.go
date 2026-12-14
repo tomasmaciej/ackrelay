@@ -23,13 +23,16 @@ func (c Config) Validate() error {
 		if err := validateAddress(e.Addr); err != nil {
 			return fmt.Errorf("%s_ADDR: %w", name, err)
 		}
-		if e.Insecure && (e.CertFile != "" || e.KeyFile != "") || !e.Insecure && (e.CertFile == "" || e.KeyFile == "") {
+		if e.Insecure && (e.CertFile != "" || e.KeyFile != "" || e.ClientCAFile != "") || !e.Insecure && (e.CertFile == "" || e.KeyFile == "") {
 			return fmt.Errorf("%s: choose explicit insecure mode or TLS certificate and key", name)
 		}
 		return nil
 	}
 	if err := check("GRPC", c.GRPC); err != nil {
 		return err
+	}
+	if c.HTTP.ClientCAFile != "" || c.TCP.ClientCAFile != "" {
+		return fmt.Errorf("TLS client CA is only supported on the gRPC endpoint")
 	}
 	if c.WebSocketEnabled {
 		if err := check("HTTP", c.HTTP); err != nil {

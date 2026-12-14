@@ -108,7 +108,10 @@ func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, list
 		return fmt.Errorf("gRPC TLS: %w", err)
 	}
 	if grpcCert != nil {
-		tlsEndpoints = append(tlsEndpoints, tlsEndpoint{name: "grpc", reloader: grpcCert, selectEP: func(cfg config.Config) config.Endpoint { return cfg.GRPC }})
+		// Always wire GetConfigForClient on TLS gRPC so client CAs can be enabled
+		// or rotated on reload without restarting the listener.
+		gtls.GetConfigForClient = grpcCert.GetConfigForClient
+		tlsEndpoints = append(tlsEndpoints, tlsEndpoint{name: "grpc", reloader: grpcCert, allowClientCA: true, selectEP: func(cfg config.Config) config.Endpoint { return cfg.GRPC }})
 	}
 	var rpcStats func() connection.RPCStats
 	var prepareTokens func([]string) (func(), error)
@@ -258,7 +261,7 @@ func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, list
 		}(r)
 	}
 	if ctx.Err() == nil && state.CompareAndSwap(starting, serving) {
-		log.Info("gateway ready")
+		log.Info("gateway ready", "grpc_mtls", c.GRPC.ClientCAFile != "")
 	}
 	var cause error
 	reloadCh := opts.Reload
