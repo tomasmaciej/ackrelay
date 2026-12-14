@@ -161,3 +161,26 @@ func (e Endpoint) TLSReloader() (*tls.Config, *CertReloader, error) {
 	}
 	return tc, reloader, nil
 }
+
+// CheckRuntimeFiles validates the configuration and verifies that all enabled
+// TLS certificate, key and client CA files can be opened and parsed without
+// binding any network listeners.
+func (c Config) CheckRuntimeFiles() error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if _, _, err := c.GRPC.TLSReloader(); err != nil {
+		return fmt.Errorf("gRPC TLS: %w", err)
+	}
+	if c.WebSocketEnabled {
+		if _, _, err := c.HTTP.TLSReloader(); err != nil {
+			return fmt.Errorf("HTTP TLS: %w", err)
+		}
+	}
+	if c.TCPEnabled {
+		if _, _, err := c.TCP.TLSReloader(); err != nil {
+			return fmt.Errorf("TCP TLS: %w", err)
+		}
+	}
+	return nil
+}

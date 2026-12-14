@@ -24,7 +24,7 @@ func (r *Registry) watch(e *entry) {
 }
 
 func (r *Registry) Disconnect(t domain.Target) (domain.DisconnectResult, error) {
-	if err := t.Validate(domain.DefaultLimits()); err != nil {
+	if err := t.Validate(r.limits); err != nil {
 		return domain.DisconnectResult{}, err
 	}
 	r.mu.Lock()

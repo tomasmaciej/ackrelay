@@ -12,10 +12,20 @@ type Config struct {
 	DefaultPageSize int
 	MaxPageSize     int
 	ReplaceDevice   bool
+	// MaxIDBytes bounds session, user, device and target identifiers.
+	// Zero selects domain.DefaultLimits().MaxIDBytes.
+	MaxIDBytes int
 }
 
 func DefaultConfig() Config {
-	return Config{MaxConnections: 10000, MaxPerUser: 32, DefaultPageSize: 100, MaxPageSize: 1000, ReplaceDevice: true}
+	return Config{
+		MaxConnections:  10000,
+		MaxPerUser:      32,
+		DefaultPageSize: 100,
+		MaxPageSize:     1000,
+		ReplaceDevice:   true,
+		MaxIDBytes:      domain.DefaultLimits().MaxIDBytes,
+	}
 }
 
 func (c Config) Validate() error {
@@ -29,8 +39,18 @@ func (c Config) Validate() error {
 		field = "DefaultPageSize"
 	case c.MaxPageSize < c.DefaultPageSize || c.MaxPageSize > 10000:
 		field = "MaxPageSize"
+	case c.MaxIDBytes < 0 || c.MaxIDBytes > 4096:
+		field = "MaxIDBytes"
 	default:
 		return nil
 	}
 	return fmt.Errorf("%w: registry.%s", domain.ErrInvalidLimits, field)
+}
+
+func (c Config) limits() domain.Limits {
+	l := domain.DefaultLimits()
+	if c.MaxIDBytes > 0 {
+		l.MaxIDBytes = c.MaxIDBytes
+	}
+	return l
 }

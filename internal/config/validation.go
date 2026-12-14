@@ -125,10 +125,9 @@ func (c Config) Validate() error {
 	}
 	// Include repeated targets, recipient outcomes, presence pages and ticket responses.
 	idBytes := int64(c.Publish.Limits.MaxIDBytes)
-	identityBytes := int64(domain.DefaultLimits().MaxIDBytes)
 	targets := int64(c.Publish.Limits.MaxTargets)
 	recv := max(size+targets*(2*idBytes+32), 4096+2*idBytes+64, 3*int64(c.Ticket.MaxIDBytes)+64)
-	send := max(targets*(2*idBytes+32+64)+64, int64(c.Registry.MaxPageSize)*(2*identityBytes+int64(c.Ticket.MaxIDBytes)+32+64)+4096, int64(c.Ticket.MaxTokenBytes)+64)
+	send := max(targets*(2*idBytes+32+64)+64, int64(c.Registry.MaxPageSize)*(2*idBytes+int64(c.Ticket.MaxIDBytes)+32+64)+4096, int64(c.Ticket.MaxTokenBytes)+64)
 	if c.GRPCMaxRecvBytes <= 0 || c.GRPCMaxRecvBytes > 16<<20 || c.GRPCMaxSendBytes <= 0 || c.GRPCMaxSendBytes > 16<<20 || int64(c.GRPCMaxRecvBytes) < recv || int64(c.GRPCMaxSendBytes) < send {
 		return fmt.Errorf("invalid gRPC message limits")
 	}

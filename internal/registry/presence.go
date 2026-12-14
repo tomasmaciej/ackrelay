@@ -14,7 +14,7 @@ type cursor struct {
 
 // Presence returns a page of a live index; successive pages are not a stable snapshot.
 func (r *Registry) Presence(req domain.PresenceRequest) (domain.PresenceResult, error) {
-	if err := req.Target.Validate(domain.DefaultLimits()); err != nil {
+	if err := req.Target.Validate(r.limits); err != nil {
 		return domain.PresenceResult{}, err
 	}
 	n := int(req.PageSize)
@@ -24,7 +24,7 @@ func (r *Registry) Presence(req domain.PresenceRequest) (domain.PresenceResult, 
 	if n < 0 || n > r.cfg.MaxPageSize {
 		return domain.PresenceResult{}, domain.ErrInvalidLimits
 	}
-	c, err := decodePageToken(req.PageToken, req.Target)
+	c, err := decodePageTokenWithLimits(req.PageToken, req.Target, r.limits)
 	if err != nil {
 		return domain.PresenceResult{}, err
 	}
@@ -65,6 +65,10 @@ func encodePageToken(target domain.Target, after string) (string, error) {
 }
 
 func decodePageToken(token string, target domain.Target) (cursor, error) {
+	return decodePageTokenWithLimits(token, target, domain.DefaultLimits())
+}
+
+func decodePageTokenWithLimits(token string, target domain.Target, limits domain.Limits) (cursor, error) {
 	if token == "" {
 		return cursor{}, nil
 	}
@@ -79,7 +83,7 @@ func decodePageToken(token string, target domain.Target) (cursor, error) {
 	if err := json.Unmarshal(data, &c); err != nil || c.Target != target || c.After == "" {
 		return cursor{}, domain.ErrInvalidPageToken
 	}
-	if err := (domain.Target{UserID: target.UserID, SessionID: c.After}).Validate(domain.DefaultLimits()); err != nil {
+	if err := (domain.Target{UserID: target.UserID, SessionID: c.After}).Validate(limits); err != nil {
 		return cursor{}, domain.ErrInvalidPageToken
 	}
 	return c, nil

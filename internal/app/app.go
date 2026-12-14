@@ -74,6 +74,9 @@ func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, list
 	c.Native.IOObserver = metrics
 	c.WebSocket.Session.Budget = budget
 	c.Native.Session.Budget = budget
+	c.Registry.MaxIDBytes = c.Publish.Limits.MaxIDBytes
+	c.WebSocket.Session.MaxIDBytes = c.Publish.Limits.MaxIDBytes
+	c.Native.Session.MaxIDBytes = c.Publish.Limits.MaxIDBytes
 	tracker, err := ack.NewTracker(c.ACK)
 	if err != nil {
 		return err

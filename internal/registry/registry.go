@@ -15,6 +15,7 @@ type entry struct {
 type Registry struct {
 	mu       sync.RWMutex
 	cfg      Config
+	limits   domain.Limits
 	byID     map[string]*entry
 	pending  map[string]*entry
 	byUser   map[string]map[string]*entry
@@ -33,6 +34,7 @@ func New(cfg Config, tracker DisconnectObserver, observer domain.Observer) (*Reg
 	}
 	return &Registry{
 		cfg:      cfg,
+		limits:   cfg.limits(),
 		byID:     make(map[string]*entry),
 		pending:  make(map[string]*entry),
 		byUser:   make(map[string]map[string]*entry),
@@ -75,7 +77,7 @@ func (r *Registry) Reserve(s domain.Session) (*Reservation, error) {
 		return nil, domain.ErrInvalidRecipients
 	}
 	i := s.Info()
-	if err := i.Validate(domain.DefaultLimits()); err != nil {
+	if err := i.Validate(r.limits); err != nil {
 		return nil, err
 	}
 	r.mu.Lock()
