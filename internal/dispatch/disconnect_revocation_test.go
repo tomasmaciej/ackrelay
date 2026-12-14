@@ -3,12 +3,14 @@ package dispatch
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/tomasmaciej/ackrelay/internal/ack"
 	"github.com/tomasmaciej/ackrelay/internal/domain"
 	"github.com/tomasmaciej/ackrelay/internal/registry"
+	"github.com/tomasmaciej/ackrelay/internal/security/ticket"
 	"github.com/tomasmaciej/ackrelay/internal/session"
 )
 
@@ -20,6 +22,17 @@ type spyRevoker struct {
 func (r *spyRevoker) Revoke(userID, deviceID string) error {
 	r.calls = append(r.calls, [2]string{userID, deviceID})
 	return r.err
+}
+
+type blockingRevoker struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingRevoker) Revoke(string, string) error {
+	close(r.entered)
+	<-r.release
+	return nil
 }
 
 func TestDisconnectInvokesTicketRevokerByTargetScope(t *testing.T) {
@@ -108,5 +121,137 @@ func TestDisconnectInvokesTicketRevokerByTargetScope(t *testing.T) {
 	}
 	if len(spy.calls) != before {
 		t.Fatal("revoker called while shutting down")
+	}
+}
+
+func TestDisconnectSkipsRevokeAboveTicketMaxIDBytes(t *testing.T) {
+	tracker, err := ack.NewTracker(ack.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tracker.Close()
+	reg, err := registry.New(registry.DefaultConfig(), tracker, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		reg.CloseAll()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = reg.Wait(ctx)
+	}()
+	pubCfg := DefaultConfig()
+	pubCfg.Limits.MaxIDBytes = 64
+	svc, err := NewPublishService(reg, tracker, pubCfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	tCfg := ticket.DefaultConfig()
+	tCfg.MaxIDBytes = 32
+	tm, err := ticket.NewManager(tCfg, ticket.KeySet{
+		ActiveID: "primary",
+		Keys:     map[string][]byte{"primary": make([]byte, 32)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SetTicketRevoker(tm)
+
+	// A 48-byte user ID is valid for Publish/Disconnect (<=64) but cannot have
+	// any minted ticket (>32). Disconnect must succeed without ErrInvalidRecipients.
+	longUser := strings.Repeat("u", 48)
+	if res, err := svc.Disconnect(domain.Target{UserID: longUser}); err != nil || res.MatchedConnections != 0 {
+		t.Fatalf("long user disconnect failed: %+v %v", res, err)
+	}
+	if tm.Stats().Revocations != 0 {
+		t.Fatalf("unexpected revocation recorded: %+v", tm.Stats())
+	}
+
+	// A short user with a 48-byte device ID also succeeds as a safe no-op.
+	if res, err := svc.Disconnect(domain.Target{UserID: "u1", DeviceID: strings.Repeat("d", 48)}); err != nil || res.MatchedConnections != 0 {
+		t.Fatalf("long device disconnect failed: %+v %v", res, err)
+	}
+	if tm.Stats().Revocations != 0 {
+		t.Fatalf("unexpected revocation recorded for long device: %+v", tm.Stats())
+	}
+
+	// A target within Ticket.MaxIDBytes still records a revocation.
+	if _, err := svc.Disconnect(domain.Target{UserID: "u1", DeviceID: "d1"}); err != nil {
+		t.Fatalf("in-bounds disconnect failed: %v", err)
+	}
+	if tm.Stats().Revocations != 1 {
+		t.Fatalf("expected 1 revocation, got %+v", tm.Stats())
+	}
+}
+
+func TestDisconnectDoesNotBlockPublishAdmissionAndDrainsOnClose(t *testing.T) {
+	tracker, err := ack.NewTracker(ack.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tracker.Close()
+	reg, err := registry.New(registry.DefaultConfig(), tracker, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		reg.CloseAll()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = reg.Wait(ctx)
+	}()
+	svc, err := NewPublishService(reg, tracker, DefaultConfig(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blocker := &blockingRevoker{entered: make(chan struct{}), release: make(chan struct{})}
+	svc.SetTicketRevoker(blocker)
+
+	discDone := make(chan error, 1)
+	go func() {
+		_, err := svc.Disconnect(domain.Target{UserID: "u1"})
+		discDone <- err
+	}()
+	select {
+	case <-blocker.entered:
+	case <-time.After(time.Second):
+		t.Fatal("Disconnect did not invoke revoker")
+	}
+
+	// Publish must not block while Disconnect is inside Revoke, and Stats must
+	// not inflate ActivePublishes.
+	if svc.Stats().ActivePublishes != 0 {
+		t.Fatalf("Disconnect inflated ActivePublishes: %+v", svc.Stats())
+	}
+	pubCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := svc.Publish(pubCtx, domain.PublishRequest{
+		Event:   domain.Event{ID: "e1", Type: "demo"},
+		Targets: []domain.Target{{UserID: "u2"}},
+		Mode:    domain.DeliveryModeBestEffort,
+	}); err != nil {
+		t.Fatalf("Publish blocked or failed during Disconnect: %v", err)
+	}
+
+	// Close must wait for the in-flight Disconnect before Wait returns.
+	svc.Close()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	err = svc.Wait(waitCtx)
+	waitCancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Wait returned before in-flight Disconnect finished: %v", err)
+	}
+
+	close(blocker.release)
+	if err := <-discDone; err != nil {
+		t.Fatalf("in-flight Disconnect failed: %v", err)
+	}
+	finalCtx, finalCancel := context.WithTimeout(context.Background(), time.Second)
+	defer finalCancel()
+	if err := svc.Wait(finalCtx); err != nil {
+		t.Fatalf("Wait did not complete after Disconnect finished: %v", err)
 	}
 }

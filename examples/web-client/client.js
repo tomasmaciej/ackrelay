@@ -13,21 +13,24 @@ function state(text, active) {
 }
 $('connect').onclick = () => {
   if (socket || !$('ticket').value) return;
-  const ticket = $('ticket').value;
+  let ticket = $('ticket').value;
   let connection;
   try {
     const url = new URL($('endpoint').value);
     if (!['ws:', 'wss:'].includes(url.protocol) || url.username || url.password || url.hash) throw new Error();
     connection = new WebSocket(url);
-  } catch { log('Invalid endpoint or connection parameters.'); return; }
+  } catch { ticket = ''; log('Invalid endpoint or connection parameters.'); return; }
   $('ticket').value = '';
   socket = connection;
   state('Connecting', true);
   let ready = false;
   const timer = setTimeout(() => { if (!ready) connection.close(); }, 10000);
   connection.onopen = () => {
-    if (socket !== connection) return;
-    connection.send(JSON.stringify({type: 'hello', protocol_version: 1, ticket}));
+    const token = ticket;
+    ticket = '';
+    connection.onopen = null;
+    if (socket !== connection || !token) return;
+    connection.send(JSON.stringify({type: 'hello', protocol_version: 1, ticket: token}));
   };
   connection.onmessage = ({data}) => {
     if (socket !== connection) return;
@@ -45,6 +48,8 @@ $('connect').onclick = () => {
   };
   connection.onerror = () => { if (socket === connection) log('Connection failed.'); };
   connection.onclose = ({code}) => {
+    ticket = '';
+    connection.onopen = null;
     clearTimeout(timer);
     if (socket !== connection) return;
     socket = undefined; state('Disconnected', false); log(`Closed (${code}); mint a new ticket to reconnect.`);

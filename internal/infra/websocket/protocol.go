@@ -72,6 +72,51 @@ func encodeDelivery(d domain.Delivery) ([]byte, error) {
 	})
 }
 
+// decodeObject strictly decodes a single top-level JSON object: valid UTF-8,
+// no duplicate top-level keys, and no trailing tokens.
+func decodeObject(data []byte, visit func(key string, raw json.RawMessage) bool) bool {
+	if !utf8.Valid(data) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+	seen := make(map[string]struct{}, 3)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return false
+		}
+		if _, dup := seen[key]; dup {
+			return false
+		}
+		seen[key] = struct{}{}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return false
+		}
+		if !visit(key, raw) {
+			return false
+		}
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return false
+	}
+	return true
+}
+
+func unmarshalJSONString(raw json.RawMessage, dst *string) bool {
+	return len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, dst) == nil
+}
+
 // decodeHello requires canonical field names and rejects ambiguous top-level
 // duplicates. protocol_version is optional and defaults to 1; when present it
 // must be the integer 1. Unknown extension fields remain forward compatible.
@@ -79,64 +124,29 @@ func decodeHello(data []byte) (string, error) {
 	bad := func() (string, error) {
 		return "", fmt.Errorf("%w: invalid hello JSON", domain.ErrProtocolViolation)
 	}
-	if !utf8.Valid(data) {
-		return bad()
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return bad()
-	}
-	seen := make(map[string]struct{}, 3)
 	var frameType, ticket string
 	version := protocolVersion
-	for dec.More() {
-		tok, err := dec.Token()
-		if err != nil {
-			return bad()
-		}
-		key, ok := tok.(string)
-		if !ok {
-			return bad()
-		}
-		if _, ok := seen[key]; ok {
-			return bad()
-		}
-		seen[key] = struct{}{}
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return bad()
-		}
+	ok := decodeObject(data, func(key string, raw json.RawMessage) bool {
 		switch key {
 		case "type":
-			if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &frameType) != nil {
-				return bad()
-			}
+			return unmarshalJSONString(raw, &frameType)
 		case "ticket":
-			if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &ticket) != nil {
-				return bad()
-			}
+			return unmarshalJSONString(raw, &ticket)
 		case "protocol_version":
 			if len(raw) == 0 || raw[0] < '0' || raw[0] > '9' {
-				return bad()
+				return false
 			}
 			n, err := strconv.ParseUint(string(raw), 10, 32)
 			if err != nil {
-				return bad()
+				return false
 			}
 			version = int(n)
+			return true
 		default:
-			if strings.EqualFold(key, "type") || strings.EqualFold(key, "ticket") || strings.EqualFold(key, "protocol_version") {
-				return bad()
-			}
+			return !strings.EqualFold(key, "type") && !strings.EqualFold(key, "ticket") && !strings.EqualFold(key, "protocol_version")
 		}
-	}
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
-		return bad()
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return bad()
-	}
-	if frameType != typeHello || version != protocolVersion || ticket == "" {
+	})
+	if !ok || frameType != typeHello || version != protocolVersion || ticket == "" {
 		return bad()
 	}
 	return ticket, nil
@@ -148,56 +158,20 @@ func decodeAck(data []byte) (domain.Acknowledgement, error) {
 	bad := func() (domain.Acknowledgement, error) {
 		return domain.Acknowledgement{}, fmt.Errorf("%w: invalid acknowledgement JSON", domain.ErrProtocolViolation)
 	}
-	if !utf8.Valid(data) {
-		return bad()
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return bad()
-	}
-	seen := make(map[string]struct{}, 3)
 	var a ackFrame
-	for dec.More() {
-		tok, err := dec.Token()
-		if err != nil {
-			return bad()
-		}
-		key, ok := tok.(string)
-		if !ok {
-			return bad()
-		}
-		if _, ok := seen[key]; ok {
-			return bad()
-		}
-		seen[key] = struct{}{}
-		var dst *string
+	ok := decodeObject(data, func(key string, raw json.RawMessage) bool {
 		switch key {
 		case "type":
-			dst = &a.Type
+			return unmarshalJSONString(raw, &a.Type)
 		case "delivery_id":
-			dst = &a.DeliveryID
+			return unmarshalJSONString(raw, &a.DeliveryID)
 		case "event_id":
-			dst = &a.EventID
+			return unmarshalJSONString(raw, &a.EventID)
 		default:
-			if strings.EqualFold(key, "type") || strings.EqualFold(key, "delivery_id") || strings.EqualFold(key, "event_id") {
-				return bad()
-			}
+			return !strings.EqualFold(key, "type") && !strings.EqualFold(key, "delivery_id") && !strings.EqualFold(key, "event_id")
 		}
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return bad()
-		}
-		if dst != nil && (len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, dst) != nil) {
-			return bad()
-		}
-	}
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
-		return bad()
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return bad()
-	}
-	if a.Type != typeAck || a.DeliveryID == "" || a.EventID == "" {
+	})
+	if !ok || a.Type != typeAck || a.DeliveryID == "" || a.EventID == "" {
 		return bad()
 	}
 	return domain.Acknowledgement{DeliveryID: a.DeliveryID, EventID: a.EventID}, nil

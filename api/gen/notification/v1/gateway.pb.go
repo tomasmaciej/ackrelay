@@ -887,7 +887,10 @@ func (x *PresenceResponse) GetNextPageToken() string {
 type DisconnectRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Covers matching reserved, prepared and committed sessions.
-	// Does not revoke all previously minted unused tickets.
+	// User-wide and device-scoped disconnects also revoke previously minted
+	// unused tickets for the target; session-scoped disconnects do not.
+	// If revocation storage is at capacity, matching sessions are still
+	// closed while the RPC returns ResourceExhausted.
 	Target        *Target `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

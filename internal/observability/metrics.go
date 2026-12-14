@@ -35,6 +35,7 @@ type Sources struct {
 	Egress         *session.Budget
 	Tickets        *ticket.Manager
 	WebSocket, TCP func() connection.GateStats
+	WSAuth         func() connection.WSAuthStats
 	Listeners      map[string]func() connection.ListenerStats
 	RPC            func() connection.RPCStats
 	Traffic        *connection.TrafficBudget
@@ -366,6 +367,12 @@ func (m *Metrics) write(w io.Writer, sources Sources) {
 				p("ackrelay_handshake_results_total{transport=%q,result=%q} %d\n", x.name, connection.HandshakeResult(i).String(), n)
 			}
 		}
+	}
+	if sources.WSAuth != nil {
+		s := sources.WSAuth()
+		meta("ws_auth_total", "counter", "Authenticated WebSocket handshakes by credential delivery method.")
+		p("ackrelay_ws_auth_total{method=\"query\"} %d\n", s.Query)
+		p("ackrelay_ws_auth_total{method=\"hello\"} %d\n", s.Hello)
 	}
 	if len(sources.Listeners) > 0 {
 		type entry struct {

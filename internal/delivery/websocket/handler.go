@@ -19,6 +19,10 @@ import (
 	ws "github.com/coder/websocket"
 )
 
+// preAuthCloseTimeout bounds the WebSocket close handshake on unauthenticated
+// or pre-session rejections so silent peers cannot hold handshake/pending slots.
+const preAuthCloseTimeout = 250 * time.Millisecond
+
 type Config struct {
 	Connection               connection.Config
 	MaxMessageBytes          int64
@@ -40,11 +44,13 @@ func DefaultConfig() Config {
 }
 
 type Handler struct {
-	cfg     Config
-	gate    *connection.Gate
-	reg     *registry.Registry
-	tracker *ack.Tracker
-	tickets *ticket.Manager
+	cfg       Config
+	gate      *connection.Gate
+	reg       *registry.Registry
+	tracker   *ack.Tracker
+	tickets   *ticket.Manager
+	authQuery atomic.Uint64
+	authHello atomic.Uint64
 }
 
 func New(c Config, r *registry.Registry, t *ack.Tracker, m *ticket.Manager) (*Handler, error) {
@@ -171,13 +177,27 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		admission.HandshakeFailed(connection.HandshakeUpgrade)
 		return
 	}
-	defer p.Close(domain.CloseTransportError)
+	deadline := time.Now().Add(h.cfg.Connection.HandshakeTimeout)
+	closePreAuth := func(reason domain.CloseReason) {
+		closeDeadline := deadline
+		if capped := time.Now().Add(preAuthCloseTimeout); capped.Before(closeDeadline) {
+			closeDeadline = capped
+		}
+		p.CloseWithDeadline(reason, closeDeadline)
+	}
+	established := false
+	defer func() {
+		if established {
+			p.Close(domain.CloseTransportError)
+		} else {
+			closePreAuth(domain.CloseTransportError)
+		}
+	}()
 	p.SetOutboundLimit(h.cfg.MaxOutboundMessageBytes)
 	if ctx.Err() != nil {
-		p.Close(domain.CloseShutdown)
+		closePreAuth(domain.CloseShutdown)
 		return
 	}
-	deadline := time.Now().Add(h.cfg.Connection.HandshakeTimeout)
 	token := queryToken
 	if useHelloAuth {
 		hc, cancel := context.WithDeadline(ctx, deadline)
@@ -185,35 +205,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		cancel()
 		if e != nil {
 			if ctx.Err() != nil {
-				p.Close(domain.CloseShutdown)
+				closePreAuth(domain.CloseShutdown)
 			} else if errors.Is(e, domain.ErrProtocolViolation) || errors.Is(e, domain.ErrFrameTooLarge) {
 				admission.HandshakeFailed(connection.HandshakeProtocol)
-				p.Close(domain.CloseProtocolError)
+				closePreAuth(domain.CloseProtocolError)
 			} else {
 				admission.HandshakeFailed(connection.HandshakeProtocol)
-				p.Close(domain.CloseTransportError)
+				closePreAuth(domain.CloseTransportError)
 			}
 			return
 		}
 		if e := p.SetReadLimit(h.cfg.MaxMessageBytes); e != nil {
 			admission.HandshakeFailed(connection.HandshakeProtocol)
-			p.Close(domain.CloseTransportError)
+			closePreAuth(domain.CloseTransportError)
 			return
 		}
 	}
 	claims, e := h.tickets.Verify(token, domain.TransportWebSocket)
 	if e != nil {
 		admission.HandshakeFailed(connection.HandshakeAuth)
-		p.Close(domain.CloseProtocolError)
+		closePreAuth(domain.CloseProtocolError)
 		return
 	}
 	s, reservation, e := connection.PrepareSession(claims, h.cfg.Connection.Session, h.reg)
 	if e != nil {
 		admission.HandshakeFailed(connection.HandshakeRegistry)
 		if errors.Is(e, domain.ErrShuttingDown) {
-			p.Close(domain.CloseShutdown)
+			closePreAuth(domain.CloseShutdown)
 		} else {
-			p.Close(domain.CloseTransportError)
+			closePreAuth(domain.CloseTransportError)
 		}
 		return
 	}
@@ -221,11 +241,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer reservation.Cancel()
 	if e := h.tickets.CheckNotRevoked(claims); e != nil {
 		admission.HandshakeFailed(connection.HandshakeAuth)
-		p.Close(domain.CloseAdministrative)
+		closePreAuth(domain.CloseAdministrative)
 		return
+	}
+	if useHelloAuth {
+		h.authHello.Add(1)
+	} else {
+		h.authQuery.Add(1)
 	}
 	if e := reservation.Prepare(); e != nil {
 		admission.HandshakeFailed(connection.HandshakeRegistry)
+		if reason := s.Reason(); reason != "" {
+			closePreAuth(reason)
+		} else if errors.Is(e, domain.ErrShuttingDown) {
+			closePreAuth(domain.CloseShutdown)
+		} else {
+			closePreAuth(domain.CloseTransportError)
+		}
 		return
 	}
 	hc, cancel := context.WithDeadline(ctx, deadline)
@@ -235,22 +267,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		admission.HandshakeFailed(connection.HandshakeWriteReady)
 		if ctx.Err() != nil {
 			s.Close(domain.CloseShutdown)
+			closePreAuth(domain.CloseShutdown)
 		} else {
 			s.Close(domain.CloseTransportError)
+			closePreAuth(domain.CloseTransportError)
 		}
 		return
 	}
 	if ctx.Err() != nil {
 		s.Close(domain.CloseShutdown)
+		closePreAuth(domain.CloseShutdown)
 		return
 	}
 	if e := reservation.Activate(); e != nil {
 		admission.HandshakeFailed(connection.HandshakeRegistry)
 		if reason := s.Reason(); reason != "" {
-			p.Close(reason)
+			closePreAuth(reason)
+		} else if errors.Is(e, domain.ErrShuttingDown) {
+			closePreAuth(domain.CloseShutdown)
+		} else {
+			closePreAuth(domain.CloseTransportError)
 		}
 		return
 	}
+	established = true
 	admission.HandshakeDone()
 	connection.MarkHTTPSocketEstablished(r.Context())
 	connection.Run(ctx, s, p, h.tracker, cfg)
@@ -261,3 +301,7 @@ func (h *Handler) Wait(ctx context.Context) error { return h.gate.Wait(ctx) }
 func (h *Handler) StopAdmission() { h.gate.StopAdmission() }
 
 func (h *Handler) AdmissionStats() connection.GateStats { return h.gate.Snapshot() }
+
+func (h *Handler) AuthStats() connection.WSAuthStats {
+	return connection.WSAuthStats{Query: h.authQuery.Load(), Hello: h.authHello.Load()}
+}

@@ -16,15 +16,16 @@ type TicketRevoker interface {
 }
 
 type PublishService struct {
-	registry *registry.Registry
-	acks     *ack.Tracker
-	cfg      PublishConfig
-	observer domain.Observer
-	revoker  TicketRevoker
-	mu       sync.Mutex
-	active   int
-	closing  bool
-	drained  chan struct{}
+	registry          *registry.Registry
+	acks              *ack.Tracker
+	cfg               PublishConfig
+	observer          domain.Observer
+	revoker           TicketRevoker
+	mu                sync.Mutex
+	active            int
+	activeDisconnects int
+	closing           bool
+	drained           chan struct{}
 }
 
 func NewPublishService(reg *registry.Registry, tracker *ack.Tracker, cfg PublishConfig, observer domain.Observer) (*PublishService, error) {
@@ -55,20 +56,33 @@ func (s *PublishService) Presence(req domain.PresenceRequest) (domain.PresenceRe
 	}
 	return s.registry.Presence(req)
 }
+
 func (s *PublishService) Disconnect(target domain.Target) (domain.DisconnectResult, error) {
 	if err := target.Validate(s.cfg.Limits); err != nil {
 		return domain.DisconnectResult{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closing {
-		return domain.DisconnectResult{}, domain.ErrShuttingDown
+	revoker, err := s.admitDisconnect()
+	if err != nil {
+		return domain.DisconnectResult{}, err
 	}
+	defer s.releaseDisconnect()
+
 	// Revoke unused tickets before disconnecting active/pending sessions so
 	// concurrent handshakes that already passed Verify are caught by CheckNotRevoked.
+	// If an already-validated target exceeds the ticket manager's MaxIDBytes, no
+	// ticket could have been minted for it, so revocation is a safe no-op.
 	var revokeErr error
-	if s.revoker != nil && target.SessionID == "" {
-		revokeErr = s.revoker.Revoke(target.UserID, target.DeviceID)
+	if revoker != nil && target.SessionID == "" {
+		skip := false
+		if bounded, ok := revoker.(interface{ MaxIDBytes() int }); ok {
+			maxID := bounded.MaxIDBytes()
+			if len(target.UserID) > maxID || len(target.DeviceID) > maxID {
+				skip = true
+			}
+		}
+		if !skip {
+			revokeErr = revoker.Revoke(target.UserID, target.DeviceID)
+		}
 	}
 	res, err := s.registry.Disconnect(target)
 	if err != nil {

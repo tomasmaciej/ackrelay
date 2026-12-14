@@ -41,6 +41,9 @@ func WriteMessage(w io.Writer, message proto.Message, maxFrameBytes uint32) erro
 		return ErrInvalidMessage
 	}
 	size := proto.Size(message)
+	if size < 0 {
+		return ErrInvalidMessage
+	}
 	if size == 0 {
 		return ErrEmptyFrame
 	}

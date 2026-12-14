@@ -189,6 +189,9 @@ func (m *Manager) Mint(userID string, transport domain.Transport, kind domain.Cl
 	return token, c, nil
 }
 
+// MaxIDBytes returns the configured maximum identifier length for tickets.
+func (m *Manager) MaxIDBytes() int { return m.cfg.MaxIDBytes }
+
 // Revoke invalidates all unused tickets previously minted for userID (or for
 // the specific (userID, deviceID) pair when deviceID is non-empty). Tickets
 // minted strictly after Revoke returns remain valid even within the same wall-clock tick.

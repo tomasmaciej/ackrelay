@@ -230,3 +230,92 @@ func TestHandlerHelloLimitExceedsEstablishedLimitAndTightensAfterAuth(t *testing
 		t.Fatalf("established read limit not tightened: %v", err)
 	}
 }
+
+func TestHandlerPreAuthCloseBoundedForSilentPeer(t *testing.T) {
+	srv, h, _, _ := newTestWSFixture(t, func(c *Config) {
+		c.Connection.HandshakeTimeout = 200 * time.Millisecond
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+
+	c, _, err := ws.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+
+	// Wait near the end of HandshakeTimeout, send malformed JSON, and never read
+	// the server's close frame. The server must release the handshake slot well
+	// below the 5-second established close timeout.
+	time.Sleep(150 * time.Millisecond)
+	start := time.Now()
+	if err := c.Write(ctx, ws.MessageText, []byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for h.AdmissionStats().Handshakes != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	elapsed := time.Since(start)
+	if h.AdmissionStats().Handshakes != 0 {
+		t.Fatalf("handshake slot still held after %v: %+v", elapsed, h.AdmissionStats())
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("pre-auth close took too long for silent peer: %v", elapsed)
+	}
+}
+
+func TestHandlerAuthStatsTracksOnlyAuthenticatedHandshakes(t *testing.T) {
+	srv, h, _, m := newTestWSFixture(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+
+	// Failed query and hello attempts must not increment AuthStats.
+	_, _, _ = ws.Dial(ctx, wsURL+"?ticket=invalid", nil)
+	bad, _, err := ws.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bad.Write(ctx, ws.MessageText, []byte(`{"type":"hello","ticket":"invalid"}`))
+	_, _, _ = bad.Read(ctx)
+	bad.CloseNow()
+
+	// Successful query auth.
+	qTok, _, err := m.Mint("u1", domain.TransportWebSocket, "", "q1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qConn, _, err := ws.Dial(ctx, wsURL+"?ticket="+qTok, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer qConn.CloseNow()
+	if _, _, err := qConn.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Successful hello auth.
+	hTok, _, err := m.Mint("u1", domain.TransportWebSocket, "", "h1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hConn, _, err := ws.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hConn.CloseNow()
+	hello, _ := json.Marshal(map[string]any{"type": "hello", "protocol_version": 1, "ticket": hTok})
+	if err := hConn.Write(ctx, ws.MessageText, hello); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := hConn.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	stats := h.AuthStats()
+	if stats.Query != 1 || stats.Hello != 1 {
+		t.Fatalf("unexpected AuthStats: %+v", stats)
+	}
+}

@@ -228,6 +228,7 @@ func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, list
 	sources := observability.Sources{Registry: reg, Tracker: tracker, Dispatch: service, Egress: budget, Tickets: tickets, RPC: rpcStats, Traffic: traffic, Listeners: make(map[string]func() connection.ListenerStats)}
 	if wh != nil {
 		sources.WebSocket = wh.AdmissionStats
+		sources.WSAuth = wh.AuthStats
 	}
 	if ts != nil {
 		sources.TCP = ts.AdmissionStats

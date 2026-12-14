@@ -139,10 +139,30 @@ func (w *Wire) Ping(ctx context.Context) error { return w.conn.Ping(ctx) }
 // Close performs a closing handshake when the connection is still usable.
 // Server wires created by Accept also bound network I/O during the handshake.
 func (w *Wire) Close(reason domain.CloseReason) {
+	w.closeWithDeadline(reason, time.Now().Add(closeHandshakeTimeout))
+}
+
+// CloseWithDeadline bounds the closing handshake to deadline. If deadline has
+// already passed, the underlying connection is closed immediately without
+// waiting for a peer close frame.
+func (w *Wire) CloseWithDeadline(reason domain.CloseReason, deadline time.Time) {
+	w.closeWithDeadline(reason, deadline)
+}
+
+func (w *Wire) closeWithDeadline(reason domain.CloseReason, deadline time.Time) {
 	w.closeOnce.Do(func() {
+		now := time.Now()
+		if !deadline.After(now) {
+			if w.raw != nil {
+				_ = w.raw.SetDeadline(now)
+				_ = w.raw.Close()
+			}
+			_ = w.conn.CloseNow()
+			return
+		}
 		// The library may drain data outside its own read context during Close.
 		if w.raw != nil {
-			if err := w.raw.SetDeadline(time.Now().Add(closeHandshakeTimeout)); err != nil {
+			if err := w.raw.SetDeadline(deadline); err != nil {
 				_ = w.raw.Close()
 				_ = w.conn.CloseNow()
 				return

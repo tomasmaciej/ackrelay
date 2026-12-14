@@ -188,3 +188,8 @@ func (r HandshakeResult) String() string {
 		return "aborted"
 	}
 }
+
+// WSAuthStats counts authenticated WebSocket handshakes by credential method.
+type WSAuthStats struct {
+	Query, Hello uint64
+}
