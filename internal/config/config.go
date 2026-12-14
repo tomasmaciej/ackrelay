@@ -31,6 +31,7 @@ type Config struct {
 	GRPC, HTTP, TCP                                                     Endpoint
 	AdminAddr                                                           string
 	WebSocketEnabled, TCPEnabled, MetricsEnabled                        bool
+	WSAllowQueryTicket                                                  bool
 	ServiceToken                                                        string
 	ServiceTokens                                                       []string
 	ServiceTokenFile                                                    string
@@ -78,6 +79,7 @@ func Defaults() Config {
 		TCP:                       Endpoint{Addr: "127.0.0.1:9000"},
 		AdminAddr:                 "127.0.0.1:9090",
 		WebSocketEnabled:          true,
+		WSAllowQueryTicket:        true,
 		MetricsEnabled:            true,
 		Ticket:                    ticket.DefaultConfig(),
 		ACK:                       ack.DefaultConfig(),

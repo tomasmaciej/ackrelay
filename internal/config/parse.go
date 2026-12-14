@@ -91,6 +91,7 @@ func parseSources(lookup func(string) (string, bool), file map[string]fileValue)
 	str("GRPC_SERVICE_TOKEN_FILE", &c.ServiceTokenFile)
 	str("LOG_LEVEL", &c.LogLevel)
 	boolean("WS_ENABLED", &c.WebSocketEnabled)
+	boolean("WS_ALLOW_QUERY_TICKET", &c.WSAllowQueryTicket)
 	boolean("TCP_ENABLED", &c.TCPEnabled)
 	boolean("METRICS_ENABLED", &c.MetricsEnabled)
 	var origins string

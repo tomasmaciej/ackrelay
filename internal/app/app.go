@@ -158,7 +158,14 @@ func runWithOptions(ctx context.Context, c config.Config, log *slog.Logger, list
 	}
 	var public *http.Server
 	if c.WebSocketEnabled {
-		wh, err = ws.New(ws.Config{Connection: c.WebSocket, MaxMessageBytes: c.WSMaxMessageBytes, MaxOutboundMessageBytes: c.WSMaxOutboundMessageBytes, OriginPatterns: c.Origins}, reg, tracker, tickets)
+		wh, err = ws.New(ws.Config{
+			Connection:               c.WebSocket,
+			MaxMessageBytes:          c.WSMaxMessageBytes,
+			MaxOutboundMessageBytes:  c.WSMaxOutboundMessageBytes,
+			MaxHandshakeMessageBytes: max(c.WSMaxMessageBytes, int64(c.Ticket.MaxTokenBytes)+256),
+			OriginPatterns:           c.Origins,
+			DisableQueryTicket:       !c.WSAllowQueryTicket,
+		}, reg, tracker, tickets)
 		if err != nil {
 			return err
 		}

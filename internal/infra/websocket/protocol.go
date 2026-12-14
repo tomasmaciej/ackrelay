@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -14,6 +15,7 @@ import (
 const (
 	protocolVersion = 1
 
+	typeHello = "hello"
 	typeReady = "ready"
 	typeEvent = "event"
 	typeAck   = "ack"
@@ -68,6 +70,76 @@ func encodeDelivery(d domain.Delivery) ([]byte, error) {
 			Payload: payload,
 		},
 	})
+}
+
+// decodeHello requires canonical field names and rejects ambiguous top-level
+// duplicates. protocol_version is optional and defaults to 1; when present it
+// must be the integer 1. Unknown extension fields remain forward compatible.
+func decodeHello(data []byte) (string, error) {
+	bad := func() (string, error) {
+		return "", fmt.Errorf("%w: invalid hello JSON", domain.ErrProtocolViolation)
+	}
+	if !utf8.Valid(data) {
+		return bad()
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return bad()
+	}
+	seen := make(map[string]struct{}, 3)
+	var frameType, ticket string
+	version := protocolVersion
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return bad()
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return bad()
+		}
+		if _, ok := seen[key]; ok {
+			return bad()
+		}
+		seen[key] = struct{}{}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return bad()
+		}
+		switch key {
+		case "type":
+			if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &frameType) != nil {
+				return bad()
+			}
+		case "ticket":
+			if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &ticket) != nil {
+				return bad()
+			}
+		case "protocol_version":
+			if len(raw) == 0 || raw[0] < '0' || raw[0] > '9' {
+				return bad()
+			}
+			n, err := strconv.ParseUint(string(raw), 10, 32)
+			if err != nil {
+				return bad()
+			}
+			version = int(n)
+		default:
+			if strings.EqualFold(key, "type") || strings.EqualFold(key, "ticket") || strings.EqualFold(key, "protocol_version") {
+				return bad()
+			}
+		}
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return bad()
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return bad()
+	}
+	if frameType != typeHello || version != protocolVersion || ticket == "" {
+		return bad()
+	}
+	return ticket, nil
 }
 
 // decodeAck requires canonical names for protocol fields and rejects ambiguous

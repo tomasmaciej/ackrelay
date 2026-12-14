@@ -50,6 +50,17 @@ func validateReadLimit(maxMessageBytes int64) error {
 	return nil
 }
 
+// SetReadLimit updates the inbound frame limit between handshake and established phases.
+// Must not be called concurrently with Read or ReadHello.
+func (w *Wire) SetReadLimit(maxMessageBytes int64) error {
+	if err := validateReadLimit(maxMessageBytes); err != nil {
+		return err
+	}
+	w.maxMessageBytes = maxMessageBytes
+	w.conn.SetReadLimit(maxMessageBytes)
+	return nil
+}
+
 // Ready announces the session before deliveries are sent.
 func (w *Wire) Ready(ctx context.Context, sessionID string) error {
 	data, err := encodeReady(sessionID)
@@ -73,35 +84,52 @@ func (w *Wire) Write(ctx context.Context, d domain.Delivery) error {
 	return w.conn.Write(ctx, ws.MessageText, data)
 }
 
-// Read distinguishes application protocol violations from WebSocket I/O errors.
-func (w *Wire) Read(ctx context.Context) (domain.Acknowledgement, error) {
+func (w *Wire) readTextFrame(ctx context.Context) ([]byte, error) {
 	typ, data, err := w.conn.Read(ctx)
 	if w.aborted.Load() {
-		return domain.Acknowledgement{}, domain.ErrProtocolViolation
+		return nil, domain.ErrProtocolViolation
 	}
 	if int64(len(data)) > w.maxMessageBytes {
 		if err != nil {
-			return domain.Acknowledgement{}, fmt.Errorf("%w: %w", domain.ErrFrameTooLarge, err)
+			return nil, fmt.Errorf("%w: %w", domain.ErrFrameTooLarge, err)
 		}
-		return domain.Acknowledgement{}, domain.ErrFrameTooLarge
+		return nil, domain.ErrFrameTooLarge
 	}
 	if err != nil {
 		switch ws.CloseStatus(err) {
 		case ws.StatusNormalClosure, ws.StatusGoingAway, ws.StatusNoStatusRcvd:
-			return domain.Acknowledgement{}, io.EOF
+			return nil, io.EOF
 		case ws.StatusMessageTooBig:
-			return domain.Acknowledgement{}, fmt.Errorf("%w: %w", domain.ErrFrameTooLarge, err)
+			return nil, fmt.Errorf("%w: %w", domain.ErrFrameTooLarge, err)
 		case ws.StatusProtocolError, ws.StatusUnsupportedData, ws.StatusInvalidFramePayloadData, ws.StatusPolicyViolation:
-			return domain.Acknowledgement{}, fmt.Errorf("%w: %w", domain.ErrProtocolViolation, err)
+			return nil, fmt.Errorf("%w: %w", domain.ErrProtocolViolation, err)
 		}
 		// An EOF without a WebSocket close frame is an abnormal disconnect.
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return domain.Acknowledgement{}, fmt.Errorf("%w: %v", net.ErrClosed, err)
+			return nil, fmt.Errorf("%w: %v", net.ErrClosed, err)
 		}
-		return domain.Acknowledgement{}, err
+		return nil, err
 	}
 	if typ != ws.MessageText {
-		return domain.Acknowledgement{}, fmt.Errorf("%w: expected text message, got %v", domain.ErrProtocolViolation, typ)
+		return nil, fmt.Errorf("%w: expected text message, got %v", domain.ErrProtocolViolation, typ)
+	}
+	return data, nil
+}
+
+// ReadHello reads and validates the initial client authentication frame.
+func (w *Wire) ReadHello(ctx context.Context) (string, error) {
+	data, err := w.readTextFrame(ctx)
+	if err != nil {
+		return "", err
+	}
+	return decodeHello(data)
+}
+
+// Read distinguishes application protocol violations from WebSocket I/O errors.
+func (w *Wire) Read(ctx context.Context) (domain.Acknowledgement, error) {
+	data, err := w.readTextFrame(ctx)
+	if err != nil {
+		return domain.Acknowledgement{}, err
 	}
 	return decodeAck(data)
 }

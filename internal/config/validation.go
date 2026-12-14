@@ -140,7 +140,7 @@ func (c Config) Validate() error {
 		cfg          connection.Config
 		messageBytes int64
 		sources      bool
-	}{{c.WebSocketEnabled, c.WebSocket, max(c.WSMaxMessageBytes, int64(c.HTTPMaxHeaderBytes), int64(c.Ticket.MaxTokenBytes)+64), c.WSSources.Enabled}, {c.TCPEnabled, c.Native, max(int64(c.TCPMaxInboundFrameBytes), int64(c.Ticket.MaxTokenBytes)+64), c.TCPSources.Enabled}} {
+	}{{c.WebSocketEnabled, c.WebSocket, max(c.WSMaxMessageBytes, int64(c.HTTPMaxHeaderBytes), int64(c.Ticket.MaxTokenBytes)+256), c.WSSources.Enabled}, {c.TCPEnabled, c.Native, max(int64(c.TCPMaxInboundFrameBytes), int64(c.Ticket.MaxTokenBytes)+64), c.TCPSources.Enabled}} {
 		if !x.enabled {
 			continue
 		}

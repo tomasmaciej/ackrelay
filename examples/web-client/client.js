@@ -13,11 +13,11 @@ function state(text, active) {
 }
 $('connect').onclick = () => {
   if (socket || !$('ticket').value) return;
+  const ticket = $('ticket').value;
   let connection;
   try {
     const url = new URL($('endpoint').value);
     if (!['ws:', 'wss:'].includes(url.protocol) || url.username || url.password || url.hash) throw new Error();
-    url.searchParams.set('ticket', $('ticket').value);
     connection = new WebSocket(url);
   } catch { log('Invalid endpoint or connection parameters.'); return; }
   $('ticket').value = '';
@@ -25,6 +25,10 @@ $('connect').onclick = () => {
   state('Connecting', true);
   let ready = false;
   const timer = setTimeout(() => { if (!ready) connection.close(); }, 10000);
+  connection.onopen = () => {
+    if (socket !== connection) return;
+    connection.send(JSON.stringify({type: 'hello', protocol_version: 1, ticket}));
+  };
   connection.onmessage = ({data}) => {
     if (socket !== connection) return;
     try {

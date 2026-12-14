@@ -41,6 +41,7 @@
   },
   "websocket": {
     "enabled": true,
+    "allow_query_ticket": true,
     "origins": [],
     "max_message_bytes": 4096,
     "max_connections": 10000,

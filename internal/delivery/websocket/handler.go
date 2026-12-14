@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/tomasmaciej/ackrelay/internal/ack"
 	"github.com/tomasmaciej/ackrelay/internal/delivery/connection"
@@ -19,14 +20,23 @@ import (
 )
 
 type Config struct {
-	Connection              connection.Config
-	MaxMessageBytes         int64
-	MaxOutboundMessageBytes int64
-	OriginPatterns          []string
+	Connection               connection.Config
+	MaxMessageBytes          int64
+	MaxOutboundMessageBytes  int64
+	MaxHandshakeMessageBytes int64
+	OriginPatterns           []string
+	// DisableQueryTicket rejects ?ticket= query-string authentication and
+	// requires clients to authenticate via the first-frame hello message.
+	DisableQueryTicket bool
 }
 
 func DefaultConfig() Config {
-	return Config{Connection: connection.DefaultConfig(), MaxMessageBytes: 4 << 10, MaxOutboundMessageBytes: 512 << 10}
+	return Config{
+		Connection:               connection.DefaultConfig(),
+		MaxMessageBytes:          4 << 10,
+		MaxOutboundMessageBytes:  512 << 10,
+		MaxHandshakeMessageBytes: 8192 + 256,
+	}
 }
 
 type Handler struct {
@@ -47,6 +57,12 @@ func New(c Config, r *registry.Registry, t *ack.Tracker, m *ticket.Manager) (*Ha
 	if c.MaxOutboundMessageBytes < 256 || c.MaxOutboundMessageBytes > 16<<20 {
 		return nil, domain.ErrInvalidLimits
 	}
+	if c.MaxHandshakeMessageBytes == 0 {
+		c.MaxHandshakeMessageBytes = max(c.MaxMessageBytes, 8192+256)
+	}
+	if c.MaxHandshakeMessageBytes < c.MaxMessageBytes || c.MaxHandshakeMessageBytes > 16<<20 {
+		return nil, domain.ErrInvalidLimits
+	}
 	// The library uses path.Match; escape brackets in literal IPv6 hosts.
 	patterns := make([]string, len(c.OriginPatterns))
 	escape := strings.NewReplacer("[", `\[`, "]", `\]`)
@@ -63,6 +79,23 @@ func New(c Config, r *registry.Registry, t *ack.Tracker, m *ticket.Manager) (*Ha
 	}
 	return &Handler{cfg: c, gate: g, reg: r, tracker: t, tickets: m}, nil
 }
+
+func isWebSocketUpgrade(r *http.Request) bool {
+	return headerHasToken(r.Header.Values("Connection"), "upgrade") &&
+		headerHasToken(r.Header.Values("Upgrade"), "websocket")
+}
+
+func headerHasToken(values []string, token string) bool {
+	for _, v := range values {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", 405)
@@ -77,15 +110,31 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := admission.Context()
 	w.Header().Set("Cache-Control", "no-store")
 	values := r.URL.Query()["ticket"]
-	if len(values) != 1 {
+	var queryToken string
+	var useHelloAuth bool
+	switch len(values) {
+	case 0:
+		if !isWebSocketUpgrade(r) {
+			admission.HandshakeFailed(connection.HandshakeAuth)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		useHelloAuth = true
+	case 1:
+		if h.cfg.DisableQueryTicket {
+			admission.HandshakeFailed(connection.HandshakeAuth)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		queryToken = values[0]
+		if e := h.tickets.Check(queryToken, domain.TransportWebSocket); e != nil {
+			admission.HandshakeFailed(connection.HandshakeAuth)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+	default:
 		admission.HandshakeFailed(connection.HandshakeAuth)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	token := values[0]
-	if e := h.tickets.Check(token, domain.TransportWebSocket); e != nil {
-		admission.HandshakeFailed(connection.HandshakeAuth)
-		http.Error(w, "unauthorized", 401)
 		return
 	}
 	// The callbacks run synchronously in the library reader. Abort the socket,
@@ -111,9 +160,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return false
 	}
+	readLimit := h.cfg.MaxMessageBytes
+	if useHelloAuth {
+		readLimit = h.cfg.MaxHandshakeMessageBytes
+	}
 	p, e = wire.Accept(w, r, &ws.AcceptOptions{OriginPatterns: h.cfg.OriginPatterns, OnPingReceived: func(context.Context, []byte) bool {
 		return allowControl() && cfg.Traffic.AllowPeer(cfg.Peer, connection.TrafficControl, 1)
-	}, OnPongReceived: func(context.Context, []byte) { allowControl() }}, h.cfg.MaxMessageBytes)
+	}, OnPongReceived: func(context.Context, []byte) { allowControl() }}, readLimit)
 	if e != nil {
 		admission.HandshakeFailed(connection.HandshakeUpgrade)
 		return
@@ -123,6 +176,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if ctx.Err() != nil {
 		p.Close(domain.CloseShutdown)
 		return
+	}
+	deadline := time.Now().Add(h.cfg.Connection.HandshakeTimeout)
+	token := queryToken
+	if useHelloAuth {
+		hc, cancel := context.WithDeadline(ctx, deadline)
+		token, e = p.ReadHello(hc)
+		cancel()
+		if e != nil {
+			if ctx.Err() != nil {
+				p.Close(domain.CloseShutdown)
+			} else if errors.Is(e, domain.ErrProtocolViolation) || errors.Is(e, domain.ErrFrameTooLarge) {
+				admission.HandshakeFailed(connection.HandshakeProtocol)
+				p.Close(domain.CloseProtocolError)
+			} else {
+				admission.HandshakeFailed(connection.HandshakeProtocol)
+				p.Close(domain.CloseTransportError)
+			}
+			return
+		}
+		if e := p.SetReadLimit(h.cfg.MaxMessageBytes); e != nil {
+			admission.HandshakeFailed(connection.HandshakeProtocol)
+			p.Close(domain.CloseTransportError)
+			return
+		}
 	}
 	claims, e := h.tickets.Verify(token, domain.TransportWebSocket)
 	if e != nil {
@@ -151,7 +228,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		admission.HandshakeFailed(connection.HandshakeRegistry)
 		return
 	}
-	hc, cancel := context.WithTimeout(ctx, h.cfg.Connection.HandshakeTimeout)
+	hc, cancel := context.WithDeadline(ctx, deadline)
 	e = p.Ready(hc, s.Info().ID)
 	cancel()
 	if e != nil {
