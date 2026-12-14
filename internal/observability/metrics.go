@@ -47,16 +47,16 @@ type histogram struct {
 	seconds float64
 }
 type Metrics struct {
-	opened        [3]atomic.Uint64
-	closed        [3][len(reasons)]atomic.Uint64
-	active        [3]atomic.Int64
-	deliveries    [3][7]atomic.Uint64
-	publishes     [3][2]atomic.Uint64
-	publishErrors [3]atomic.Uint64
-	partialErrors [3]atomic.Uint64
-	ioDurations   [3][connection.IOOperationCount]histogram
-	ioResults     [3][connection.IOOperationCount][3]atomic.Uint64
-	durations     [3]histogram
+	opened            [3]atomic.Uint64
+	closed            [3][len(reasons)]atomic.Uint64
+	active            [3]atomic.Int64
+	deliveries        [3][7]atomic.Uint64
+	publishes         [3][2]atomic.Uint64
+	publishErrors     [3]atomic.Uint64
+	partialErrors     [3]atomic.Uint64
+	ioDurations       [3][connection.IOOperationCount]histogram
+	ioResults         [3][connection.IOOperationCount][3]atomic.Uint64
+	durations         [3]histogram
 	reloads           [2]atomic.Uint64
 	lastReloadSuccess atomic.Uint64
 	lastReloadUnix    atomic.Int64

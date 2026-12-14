@@ -22,11 +22,11 @@ import (
 	"testing"
 	"time"
 
+	ws "github.com/coder/websocket"
 	pb "github.com/tomasmaciej/ackrelay/api/gen/notification/v1"
 	"github.com/tomasmaciej/ackrelay/internal/config"
 	"github.com/tomasmaciej/ackrelay/internal/security/ticket"
 	"github.com/tomasmaciej/ackrelay/pkg/client"
-	ws "github.com/coder/websocket"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )

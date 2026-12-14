@@ -10,9 +10,9 @@ import (
 )
 
 type Config struct {
-	DefaultTTL, MaxTTL, ClockSkew                                  time.Duration
+	DefaultTTL, MaxTTL, ClockSkew                                   time.Duration
 	MaxTokenBytes, MaxIDBytes, MaxConsumed, MaxRevocations, MaxKeys int
-	AllowReuse                                                     bool // Explicit opt-out of single-use credentials.
+	AllowReuse                                                      bool // Explicit opt-out of single-use credentials.
 }
 
 func DefaultConfig() Config {
