@@ -126,17 +126,17 @@ func TestCLICheckConfig(t *testing.T) {
 
 func TestFormatVersionExplicitCommitIgnoresVCSModified(t *testing.T) {
 	info := &debug.BuildInfo{
-		GoVersion: "go1.27.4",
+		GoVersion: "go1.27.5",
 		Main:      debug.Module{Version: "(devel)"},
 		Settings: []debug.BuildSetting{
 			{Key: "vcs.revision", Value: "1111111111111111"},
 			{Key: "vcs.modified", Value: "true"},
 		},
 	}
-	if got := formatVersion("v0.2.0", "abcdef0123456789", "go1.27.4", info); got != "ackrelay v0.2.0 (abcdef012345, go1.27.4)" {
+	if got := formatVersion("v0.2.0", "abcdef0123456789", "go1.27.5", info); got != "ackrelay v0.2.0 (abcdef012345, go1.27.5)" {
 		t.Fatalf("explicit commit appended dirty or wrong format: %q", got)
 	}
-	if got := formatVersion("", "", "go1.27.4", info); got != "ackrelay dev (111111111111-dirty, go1.27.4)" {
+	if got := formatVersion("", "", "go1.27.5", info); got != "ackrelay dev (111111111111-dirty, go1.27.5)" {
 		t.Fatalf("VCS fallback mismatch: %q", got)
 	}
 }

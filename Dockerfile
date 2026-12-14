@@ -1,5 +1,5 @@
 # Override with a supported, patched Go release for production builds.
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS build
 
 ENV GOTOOLCHAIN=local

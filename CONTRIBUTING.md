@@ -2,7 +2,7 @@
 
 ## Development setup
 
-Use Go 1.27.4 for the qualified development build, or a compatible supported patch release, Git and Bash. The minimum Go version is defined in `go.mod`. Install `protoc` when changing the Protobuf contract (Fedora: `sudo dnf install protobuf-compiler`). The generation script installs pinned Go generator versions into a temporary directory.
+Use Go 1.27.5 for the qualified development build, or a compatible supported patch release, Git and Bash. The minimum Go version is defined in `go.mod`. Install `protoc` when changing the Protobuf contract (Fedora: `sudo dnf install protobuf-compiler`). The generation script installs pinned Go generator versions into a temporary directory.
 
 ```sh
 go mod download

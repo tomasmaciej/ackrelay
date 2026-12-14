@@ -62,7 +62,7 @@ See the [deployment guide](docs/deployment.md) for running the image, rotating c
 
 ## Quickstart
 
-Run the following commands from the repository root. You will need Go 1.27.4, Bash and OpenSSL. Python 3 is required for the browser example. Use the committed `go.sum` and generated Protobuf bindings. You only need `protoc` to regenerate the bindings (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+Run the following commands from the repository root. You will need Go 1.27.5, Bash and OpenSSL. Python 3 is required for the browser example. Use the committed `go.sum` and generated Protobuf bindings. You only need `protoc` to regenerate the bindings (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ```sh
 go mod download
