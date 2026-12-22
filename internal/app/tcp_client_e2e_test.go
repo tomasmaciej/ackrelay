@@ -215,8 +215,16 @@ func TestGatewayTCPClientReconnectsWhenDisconnectedMidHandlerE2E(t *testing.T) {
 		runErr = cl.Run(runCtx, func(ctx context.Context, sess *tcpclient.Session, d *pb.Delivery) error {
 			if d.GetEvent().GetEventId() == "mid-drop-1" {
 				close(handlerEntered)
-				<-releaseHandler
-				<-sess.Done()
+				select {
+				case <-releaseHandler:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				select {
+				case <-sess.Done():
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 				// Returning AckDelivery error (ErrClosed) must trigger reconnect.
 				return sess.AckDelivery(ctx, d)
 			}

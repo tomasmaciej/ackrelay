@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -227,13 +228,25 @@ func TestWithTimeoutRunsBeforeCustomDialOptionInterceptors(t *testing.T) {
 	}
 }
 
+type probeHealthServer struct {
+	pb.UnimplementedNotificationGatewayServiceServer
+	called atomic.Bool
+}
+
+func (p *probeHealthServer) Health(context.Context, *pb.HealthRequest) (*pb.HealthResponse, error) {
+	p.called.Store(true)
+	return &pb.HealthResponse{Ready: true}, nil
+}
+
 func TestWithDialOptionsCannotDowngradeTLS(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
+	probe := &probeHealthServer{}
 	srv := grpc.NewServer()
+	pb.RegisterNotificationGatewayServiceServer(srv, probe)
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Stop()
 
@@ -250,8 +263,8 @@ func TestWithDialOptionsCannotDowngradeTLS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	// Plaintext server must NOT be accepted when TLS was not disabled via WithInsecure.
-	if _, err := c.Health(ctx, &pb.HealthRequest{}); err == nil {
-		t.Fatal("WithDialOptions downgraded TLS to plaintext")
+	if _, err := c.Health(ctx, &pb.HealthRequest{}); err == nil || probe.called.Load() {
+		t.Fatalf("WithDialOptions downgraded TLS to plaintext: err=%v called=%t", err, probe.called.Load())
 	}
 }
 
