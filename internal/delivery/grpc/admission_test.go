@@ -34,8 +34,6 @@ func admissionServer(t *testing.T, duration time.Duration) (*g.ClientConn, strin
 	cfg.MaxConcurrentRPCs = 2
 	cfg.MaxConcurrentStreams = 4
 	cfg.RPCMaxDuration = duration
-	var snapshot func() connection.RPCStats
-	cfg.AdmissionStats = &snapshot
 	srv, err := New(cfg, s.app, s.tickets, s.health)
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +51,7 @@ func admissionServer(t *testing.T, duration time.Duration) (*g.ClientConn, strin
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cc.Close() })
-	return cc, cfg.ServiceToken, snapshot, sess
+	return cc, cfg.ServiceToken, srv.AdmissionStats, sess
 }
 func admissionContext(t *testing.T, token string) (context.Context, context.CancelFunc) {
 	t.Helper()
@@ -209,6 +207,7 @@ func TestIdleGRPCConnectionReleasesListenerSlot(t *testing.T) {
 	}
 	raw, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
+		srv.Stop()
 		t.Fatal(err)
 	}
 	l := connection.LimitListener(raw, 1, 0, 0)
