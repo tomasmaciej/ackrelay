@@ -26,7 +26,7 @@ The language-independent contract is [`api/proto/notification/v1/gateway.proto`]
 Install the Go SDK:
 
 ```sh
-go get github.com/tomasmaciej/ackrelay@v0.2.0
+go get github.com/tomasmaciej/ackrelay@v0.3.0
 ```
 
 Use an available version from [GitHub Releases](https://github.com/tomasmaciej/ackrelay/releases).
@@ -41,15 +41,26 @@ import (
     "github.com/tomasmaciej/ackrelay/pkg/client"
 )
 
-func checkGateway(addr, token string) error {
-    c, err := client.New(client.Config{Address: addr, ServiceToken: token})
+func checkGateway(addr, initialToken, caFile string) error {
+    token, err := client.NewDynamicToken(initialToken)
+    if err != nil {
+        return err
+    }
+    c, err := client.NewWithOptions(
+        addr,
+        client.WithTokenProvider(token.Token),
+        client.WithRootCA(caFile),
+        client.WithTimeout(5*time.Second),
+    )
     if err != nil {
         return err
     }
     defer c.Close()
-    ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-    defer cancel()
-    res, err := c.Health(ctx, &pb.HealthRequest{})
+
+    // Rotate the token atomically during gateway SIGHUP overlap without reconnecting:
+    // _ = token.Set(nextToken)
+
+    res, err := c.Health(context.Background(), &pb.HealthRequest{})
     if err != nil {
         return err
     }
@@ -61,14 +72,64 @@ func checkGateway(addr, token string) error {
 ```
 
 - `pkg/client` exposes the generated `Publish`, `MintTicket`, `Presence`, `Disconnect` and `Health` RPCs.
-- It attaches service-token authentication and defaults to verified TLS 1.3 using the system trust store.
-- Supply a custom `tls.Config` for a private CA or client certificate authentication (gRPC mTLS via `Certificates` / `GetClientCertificate`). `InsecureSkipVerify` is rejected. `Insecure: true` opts into plaintext for trusted development environments.
-- `New` is lazy and does not prove connectivity; check an RPC result (and `HealthResponse.Ready` for readiness). Durable retry policy belongs to the backend.
-- `client.NewWithLimits(config, client.MessageLimits{MaxRecvBytes: 8 << 20, MaxSendBytes: 4 << 20})` sets bounded default call limits (1 byte–16 MiB each). `New` defaults to 4 MiB in both directions. Match the SDK receive limit to gateway send and vice versa; individual RPC call options can override these defaults.
+- **Constructors:** `client.NewWithOptions(addr, opts...)` is the recommended entry point; `client.New(client.Config{...})` and `client.NewWithLimits(config, limits)` remain supported for backward compatibility. All constructors are lazy and do not prove connectivity; check an RPC result (and `HealthResponse.Ready` for readiness). Durable retry policy belongs to the backend.
+- **Functional options:** `WithServiceToken`, `WithTokenProvider`, `WithTLSConfig`, `WithRootCA(caFile)`, `WithMTLS(certFile, keyFile, caFile)`, `WithInsecure` (development only), `WithMessageLimits`, `WithTimeout` (applied only when the caller context has no deadline), and `WithDialOptions`. Conflicting options (such as combining `WithServiceToken` with `WithTokenProvider`, or mixing `WithInsecure`, `WithTLSConfig`, `WithRootCA`, and `WithMTLS`) are rejected at construction time.
+- **Dynamic service-token rotation:** pass `TokenProvider func(context.Context) (string, error)` (via `WithTokenProvider` or `Config.TokenProvider`), `StaticToken`, or the lock-free `DynamicToken` (`NewDynamicToken`, `Set`, `Token`). Tokens are fetched per RPC via `credentials.PerRPCCredentials` without reconnecting the underlying HTTP/2 connection, matching gateway `SIGHUP` token overlap rotation. `ServiceToken` and `TokenProvider` cannot be combined.
+- **Transport security:** verified TLS 1.3 using the system root pool is enabled by default. `WithRootCA` and `WithMTLS` read PEM files with a 1 MiB bound and strictly validate CA bundles. `InsecureSkipVerify` and TLS < 1.3 are rejected.
+- **Message limits:** default call limits are 4 MiB in both directions (configurable in `[1, 16 MiB]` via `WithMessageLimits` or `NewWithLimits`). Match the SDK receive limit to gateway send and vice versa; individual RPC call options can override these defaults.
+- **Presence pagination iterator:** `(*Client).PresenceAll(ctx, req, opts...)` returns an `iter.Seq2[*pb.SessionInfo, error]` that traverses all pages without mutating `req`, stops fetching on early `break` or context cancellation, and returns `client.ErrRepeatedPageToken` if the server repeats a cursor:
+
+```go
+for sess, err := range c.PresenceAll(ctx, &pb.PresenceRequest{
+    Target: &pb.Target{UserId: "demo"},
+}) {
+    if err != nil {
+        return err
+    }
+    _ = sess.GetSessionId()
+}
+```
+
+## High-level native TCP client (`pkg/tcpclient`)
+
+For Go services consuming native TCP events, use [`pkg/tcpclient`](../pkg/tcpclient), built directly on `pkg/protocol/tcp` with no additional external dependencies.
+
+```go
+import (
+    "context"
+
+    pb "github.com/tomasmaciej/ackrelay/api/gen/notification/v1"
+    "github.com/tomasmaciej/ackrelay/pkg/tcpclient"
+)
+
+func runReceiver(ctx context.Context, addr, caFile string, fetchTicket tcpclient.TicketProvider) error {
+    cl, err := tcpclient.New(
+        addr,
+        fetchTicket,
+        tcpclient.WithRootCA(caFile),
+        tcpclient.WithDefaultReconnect(),
+    )
+    if err != nil {
+        return err
+    }
+    return cl.Run(ctx, func(ctx context.Context, sess *tcpclient.Session, d *pb.Delivery) error {
+        // Perform durable or idempotent application processing before acknowledging.
+        return sess.AckDelivery(ctx, d)
+    })
+}
+```
+
+- **Two entry points:**
+  - `tcpclient.Dial(ctx, addr, ticket, opts...) (*Session, error)` establishes a single authenticated session, performs `ClientHello` → `Ready` within `HandshakeTimeout`, answers server `Ping` frames automatically, and exposes `SessionID()`, `Deliveries()`, `Ack(ctx, deliveryID, eventID)`, `AckDelivery(ctx, delivery)`, `Close(ctx)`, `Done()`, and `Err()`.
+  - `tcpclient.New(addr, ticketProvider, opts...)` + `(*Client).Run(ctx, handler)` drives a callback loop with optional automatic reconnection (`WithReconnect(BackoffConfig)` / `WithDefaultReconnect()`), minting a fresh single-use ticket through `TicketProvider` on every attempt. Returning a non-nil error from `handler` stops `Run` cleanly without reconnecting.
+- **Concurrency and lifecycle safety:** all outbound writes (`Pong` and `Ack`) are serialized on an internal writer goroutine, prioritizing `Pong` keepalive responses over queued ACKs. `Deliveries()` is bounded (`WithDeliveryBuffer`, default 64) to apply TCP backpressure. `Close(ctx)` is idempotent, drains already-queued writes within `ctx`, closes the socket, and joins internal goroutines.
+- **Security and defaults:** verified TLS 1.3 is required by default (`WithRootCA`, `WithTLSConfig`, or explicit `WithInsecure()` for local development only). Defaults include 5s dial/handshake/write/close timeouts, 60s per-frame read timeout (`WithReadTimeout`, detecting silent peers), 128 KiB max frame size (`WithMaxFrameBytes`), and 256 max pending outbound writes (`WithMaxPendingWrites`).
+- **Reconnect backoff & hooks:** `BackoffConfig` (`DefaultBackoffConfig()`: 250ms initial, 30s max, 2x multiplier, 25% jitter, unlimited retries) supports `MaxRetries` (returning `ErrMaxRetriesExceeded`) and lifecycle callbacks `WithOnConnect`, `WithOnDisconnect`, and `WithOnReconnectError`. Sentinel errors (`ErrClosed`, `ErrInvalidAck`, `ErrWriteQueueFull`, `ErrMaxRetriesExceeded`) can be checked with `errors.Is`.
+- See [`examples/native-client`](../examples/native-client) for a complete runnable CLI receiver using `pkg/tcpclient`.
 
 ## Native TCP protocol (`pkg/protocol/tcp`)
 
-The public [`pkg/protocol/tcp`](../pkg/protocol/tcp) package provides the same framing and Protobuf codec used by the gateway.
+The public [`pkg/protocol/tcp`](../pkg/protocol/tcp) package provides the low-level framing and Protobuf codec used by both the gateway and `pkg/tcpclient` (useful when building custom transports or non-standard client loops).
 
 ```go
 import (
@@ -88,7 +149,7 @@ if err := tcp.ReadMessage(conn, &frame, tcp.DefaultMaxFrameBytes); err != nil {
 // Validate frame.GetReady() before handling subsequent deliveries.
 ```
 
-This is a fragment of a client, not a complete connection lifecycle. See [`examples/native-client`](../examples/native-client) for TLS, deadlines, handshake, heartbeat and ACK handling.
+This is a low-level framing fragment, not a complete connection lifecycle. Most Go callers should prefer [`pkg/tcpclient`](../pkg/tcpclient) above.
 
 - **Wire format:** 4-byte unsigned big-endian payload length followed by exactly that many Protobuf payload bytes. Empty frames are invalid; the limit excludes the header.
 - **Handshake and session frames:** the first client message is `ClientHello` (`protocol_version = 1` and `ticket`); the first server message is `ServerFrame` containing `Ready`. Subsequent server frames contain `Delivery` or `Ping`; clients send `ClientFrame` containing `Ack` or `Pong`. Echo the ping nonce in the pong and include both `delivery_id` and `event_id` in an ACK. Session identity is taken from the authenticated connection.

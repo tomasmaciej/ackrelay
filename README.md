@@ -37,7 +37,7 @@ AckRelay is not a durable queue, an identity provider, or a replacement for back
 | Guide | Topics |
 | --- | --- |
 | [Configuration & live reload](docs/configuration.md) | JSON and environment reference, file-based secrets, gRPC mTLS, `SIGHUP` reloads, egress budgets, admission and ingress limits |
-| [Protocols & Go SDK](docs/protocols.md) | Delivery and disconnect semantics, `pkg/client` Go SDK, Native TCP Protobuf framing, WebSocket `hello` and query-ticket authentication |
+| [Protocols & Go SDK](docs/protocols.md) | Delivery and disconnect semantics, `pkg/client` Go SDK, `pkg/tcpclient` high-level native TCP client, `pkg/protocol/tcp` framing, WebSocket `hello` and query-ticket authentication |
 | [Observability & performance](docs/observability.md) | Admin endpoints, structured logs, Prometheus metrics reference, local benchmark results |
 | [Container deployment](docs/deployment.md) | Running the `scratch` container image, file-based secret rotation with `SIGHUP`, pre-flight `-check-config`, artifact verification |
 
@@ -53,7 +53,7 @@ A successful RPC is not necessarily a successful delivery: check `policy_satisfi
 ## Container image
 
 ```sh
-docker pull ghcr.io/tomasmaciej/ackrelay:v0.2.0
+docker pull ghcr.io/tomasmaciej/ackrelay:v0.3.0
 ```
 
 Select a published version from [GitHub Releases](https://github.com/tomasmaciej/ackrelay/releases). Docker automatically selects `linux/amd64` or `linux/arm64`. The image is based on `scratch`, runs as `65532:65532`, and contains the gateway and license notices. It has no shell or system CA bundle; provide TLS certificates, configuration and secrets at runtime. Go is not required to run the image.
@@ -139,12 +139,12 @@ The administration listener is restricted to a loopback IP. See [docs/observabil
 
 | Directory | Purpose |
 | --- | --- |
-| `examples/go-backend` | Mint tickets and publish through the Go gRPC SDK |
-| `examples/native-client` | Reference TCP client using `pkg/protocol/tcp` |
+| `examples/go-backend` | Mint tickets, inspect presence and publish through the Go gRPC SDK (`pkg/client`) |
+| `examples/native-client` | Reference TCP client using `pkg/tcpclient` |
 | `examples/web-client` | Dependency-free browser receiver using first-frame `hello` auth |
 | `examples/transactional-outbox` | Durable backend delivery decision, not a database or retry worker |
 
-The receivers demonstrate processing by displaying events. Replace that logic with your application processing before acknowledging. Never expose service tokens or signing keys to end clients, and do not copy demonstration payload or ticket logging into production. A production native receiver should separate control frames from long-running business work using a bounded worker queue, serialize writes, and reconnect with backoff and fresh tickets.
+The receivers demonstrate processing by displaying events. Replace that logic with your application processing before acknowledging. Never expose service tokens or signing keys to end clients, and do not copy demonstration payload or ticket logging into production. For production native Go receivers, use `pkg/tcpclient` (which serializes writes, handles `Ping`/`Pong` keepalive, bounds incoming delivery backpressure, and supports jittered reconnect backoff with fresh tickets via `TicketProvider`) and keep long-running business work decoupled from control frames.
 
 ## Docker Compose (development)
 

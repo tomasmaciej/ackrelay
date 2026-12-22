@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.3.0
+
+This release focuses on developer experience (DX), expanding the public Go backend SDK (`pkg/client`), introducing an official high-level native TCP client (`pkg/tcpclient`), and completing internal core transport/lifecycle cleanups deferred from v0.2.0. Full backward compatibility with v0.2.x public APIs and wire protocols is preserved, and no external Go dependencies were added.
+
+### Go backend SDK (`pkg/client`)
+- Added dynamic per-RPC service-token authentication via `TokenProvider`, `StaticToken`, and lock-free `DynamicToken` (`NewDynamicToken`, `Set`, `Token`) backed by `credentials.PerRPCCredentials`, enabling live `GRPC_SERVICE_TOKEN` rotation alongside gateway `SIGHUP` reloads without reconnecting the underlying HTTP/2 connection.
+- Rejected conflicting `ServiceToken` and `TokenProvider` configurations in `Config.Validate` while keeping existing `client.New(Config)` and `client.NewWithLimits(Config, MessageLimits)` signatures intact.
+- Added functional-option construction via `client.NewWithOptions(addr, opts...)` with `WithServiceToken`, `WithTokenProvider`, `WithTLSConfig`, `WithRootCA`, `WithMTLS(cert, key, ca)`, `WithInsecure`, `WithMessageLimits`, `WithTimeout`, and `WithDialOptions`, including bounded (1 MiB) PEM reads, strict CA bundle parsing, and explicit option conflict detection.
+- Added `(*Client).PresenceAll(ctx, req, opts...)` returning a native Go `iter.Seq2[*pb.SessionInfo, error]` pagination iterator with early-break support, context cancellation, non-mutating requests, and repeated-cursor protection (`ErrRepeatedPageToken`).
+
+### High-level native TCP client (`pkg/tcpclient`)
+- Added `pkg/tcpclient` built directly on `pkg/protocol/tcp`, providing `Dial` / `*Session` for single authenticated connections and `New` / `(*Client).Run` for managed delivery loops.
+- Enforced verified TLS 1.3 by default (`WithRootCA`, `WithTLSConfig`, explicit `WithInsecure` for local development), `ClientHello` -> `Ready` handshake timeout enforcement, per-frame read deadlines for silent peer detection, and bounded delivery channel backpressure (`WithDeliveryBuffer`).
+- Serialized all outbound socket writes on an internal writer goroutine with automatic `Ping`/`Pong` keepalive prioritized over application `Ack` / `AckDelivery` frames, plus graceful idempotent `Close(ctx)` draining queued writes and background goroutines.
+- Added optional automatic reconnection (`WithReconnect(BackoffConfig)` / `WithDefaultReconnect()`) with overflow-safe exponential backoff, jitter, `MaxRetries`, lifecycle hooks (`WithOnConnect`, `WithOnDisconnect`, `WithOnReconnectError`), and fresh single-use ticket retrieval via `TicketProvider`.
+
+### Internal core architecture
+- Introduced `internal/delivery/grpc.Server` wrapping `*google.golang.org/grpc.Server` with `Serve`, `GracefulStop`, `Stop`, `AdmissionStats`, and `PrepareTokens` methods (matching `tcp.Server` and `websocket.Handler`), removing out-parameter callbacks from `internal/delivery/grpc.Config`.
+- Decomposed `internal/app.runWithOptions` into a private `gateway` struct with dedicated lifecycle methods (`initCore`, `bindTransports`, `bindAdmin`, `startPurgeWorker`, `startReloadWorker`, `serve`, `shutdown`, `cleanup`) without altering bind order or drain semantics.
+
+### Examples & documentation
+- Updated `examples/go-backend` to use `client.NewWithOptions`, added `-ca`/`-cert`/`-key` TLS/mTLS flags, and added the `presence` command using `PresenceAll`.
+- Simplified `examples/native-client` to use `pkg/tcpclient` with graceful `SIGINT`/`SIGTERM` shutdown.
+- Updated `README.md`, `docs/protocols.md`, and `docs/deployment.md` for `v0.3.0`.
+
 ## v0.2.0
 
 This release focuses on zero-downtime production operations, transport security hardening, and operational ergonomics while maintaining backward compatibility with v0.1.x clients and configurations. No external Go dependencies were added.

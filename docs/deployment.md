@@ -5,7 +5,7 @@ To run AckRelay, you need Docker Engine on Linux (`amd64` or `arm64`), a TLS cer
 ## Image
 
 ```sh
-IMAGE=ghcr.io/tomasmaciej/ackrelay:v0.2.0
+IMAGE=ghcr.io/tomasmaciej/ackrelay:v0.3.0
 docker pull "$IMAGE"
 ```
 
