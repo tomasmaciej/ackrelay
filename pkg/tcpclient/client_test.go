@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -25,6 +27,7 @@ func TestBackoffConfigValidationAndDelay(t *testing.T) {
 		{Initial: time.Second, Max: 2 * time.Second, Multiplier: 2, Jitter: -0.1},
 		{Initial: time.Second, Max: 2 * time.Second, Multiplier: 2, Jitter: 1.1},
 		{Initial: time.Second, Max: 2 * time.Second, Multiplier: 2, MaxRetries: -1},
+		{Initial: time.Second, Max: 2 * time.Second, Multiplier: 2, ResetAfter: -time.Second},
 	} {
 		if err := bad.Validate(); err == nil {
 			t.Fatalf("accepted invalid backoff: %+v", bad)
@@ -36,6 +39,9 @@ func TestBackoffConfigValidationAndDelay(t *testing.T) {
 		Max:        500 * time.Millisecond,
 		Multiplier: 2.0,
 		Jitter:     0.25,
+	}
+	if b.resetThreshold() != 500*time.Millisecond {
+		t.Fatalf("default resetThreshold=%v, want 500ms", b.resetThreshold())
 	}
 	// Deterministic extremes: r=1 -> base, r=0 -> base*(1-Jitter).
 	if got := b.delay(1, func() float64 { return 1.0 }); got != 100*time.Millisecond {
@@ -50,6 +56,64 @@ func TestBackoffConfigValidationAndDelay(t *testing.T) {
 	// Capped at Max even for huge attempt counts (overflow-safe).
 	if got := b.delay(1000, func() float64 { return 1.0 }); got != 500*time.Millisecond {
 		t.Fatalf("attempt 1000 cap: %v", got)
+	}
+	// Overflow-safe even when Max == math.MaxInt64.
+	huge := BackoffConfig{
+		Initial:    time.Second,
+		Max:        math.MaxInt64,
+		Multiplier: 2.0,
+		Jitter:     0.25,
+	}
+	for _, r := range []float64{0.0, 0.5, 0.9999999999999999, 1.0} {
+		got := huge.delay(100, func() float64 { return r })
+		if got <= 0 || got > math.MaxInt64 {
+			t.Fatalf("huge delay overflowed for r=%v: %v", r, got)
+		}
+	}
+}
+
+func TestClientValidationAndDisabledReconnect(t *testing.T) {
+	if _, err := New("", func(context.Context) (string, error) { return "t", nil }, WithInsecure()); err == nil {
+		t.Fatal("accepted empty addr")
+	}
+	if _, err := New("127.0.0.1:9000", nil, WithInsecure()); err == nil {
+		t.Fatal("accepted nil ticket provider")
+	}
+	var nilClient *Client
+	if err := nilClient.Run(context.Background(), func(context.Context, *Session, *pb.Delivery) error { return nil }); err == nil {
+		t.Fatal("nil Client.Run succeeded")
+	}
+	cl, err := New("127.0.0.1:9000", func(context.Context) (string, error) { return "t", nil }, WithInsecure())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Run(nil, func(context.Context, *Session, *pb.Delivery) error { return nil }); err == nil {
+		t.Fatal("nil ctx accepted")
+	}
+	if err := cl.Run(context.Background(), nil); err == nil {
+		t.Fatal("nil handler accepted")
+	}
+
+	// With reconnect disabled, a server drop returns the disconnect error immediately.
+	addr := startMockTCPServer(t, nil, func(c net.Conn) {
+		if acceptMockHandshake(t, c, "sess-once") == nil {
+			return
+		}
+		_ = c.Close()
+	})
+	var calls atomic.Int32
+	onceClient, err := New(addr, func(context.Context) (string, error) {
+		calls.Add(1)
+		return "tok", nil
+	}, WithInsecure())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = onceClient.Run(ctx, func(context.Context, *Session, *pb.Delivery) error { return nil })
+	if !errors.Is(err, io.EOF) || calls.Load() != 1 {
+		t.Fatalf("err=%v calls=%d, want io.EOF and 1 call", err, calls.Load())
 	}
 }
 
@@ -157,6 +221,182 @@ func TestClientReconnectsWithFreshTicketsAfterDrop(t *testing.T) {
 	}
 	if disconnected != 2 || reconnectErrors < 2 {
 		t.Fatalf("disconnected=%d reconnectErrors=%d", disconnected, reconnectErrors)
+	}
+}
+
+// Regression tests for F-01: disconnect during handler execution and buffered
+// ACK-required deliveries on a dead session must trigger reconnect cleanly.
+func TestClientReconnectsWhenDisconnectedMidHandlerOrWithBufferedDeliveries(t *testing.T) {
+	t.Run("disconnect during handler processing", func(t *testing.T) {
+		var connNum atomic.Int32
+		handlerEntered := make(chan struct{})
+		conn1Dropped := make(chan struct{})
+
+		addr := startMockTCPServer(t, nil, func(c net.Conn) {
+			n := connNum.Add(1)
+			if acceptMockHandshake(t, c, fmt.Sprintf("sess-mid-%d", n)) == nil {
+				return
+			}
+			_ = frame.WriteMessage(c, &pb.ServerFrame{
+				Body: &pb.ServerFrame_Delivery{Delivery: &pb.Delivery{
+					DeliveryId:  fmt.Sprintf("d-%d", n),
+					AckRequired: true,
+					Event:       &pb.Event{EventId: fmt.Sprintf("ev-%d", n), EventType: "test"},
+				}},
+			}, frame.DefaultMaxFrameBytes)
+			if n == 1 {
+				// Wait until client handler is actively running, then drop the socket.
+				<-handlerEntered
+				_ = c.Close()
+				close(conn1Dropped)
+				return
+			}
+			var cf pb.ClientFrame
+			_ = frame.ReadMessage(c, &cf, frame.DefaultMaxFrameBytes)
+			_ = frame.ReadMessage(c, &cf, frame.DefaultMaxFrameBytes)
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cl, err := New(addr, func(context.Context) (string, error) { return "tok", nil },
+			WithInsecure(),
+			WithReconnect(BackoffConfig{
+				Initial:    10 * time.Millisecond,
+				Max:        50 * time.Millisecond,
+				Multiplier: 2.0,
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var gotSecond atomic.Bool
+		err = cl.Run(ctx, func(hctx context.Context, sess *Session, d *pb.Delivery) error {
+			if d.GetEvent().GetEventId() == "ev-1" {
+				close(handlerEntered)
+				<-conn1Dropped
+				// Wait until client readLoop observes EOF and marks session closed.
+				<-sess.Done()
+				return sess.AckDelivery(hctx, d)
+			}
+			if err := sess.AckDelivery(hctx, d); err != nil {
+				return err
+			}
+			gotSecond.Store(true)
+			cancel()
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) || !gotSecond.Load() {
+			t.Fatalf("reconnect after mid-handler drop failed: err=%v gotSecond=%t", err, gotSecond.Load())
+		}
+	})
+
+	t.Run("buffered ACK-required deliveries on dropped session do not kill Run", func(t *testing.T) {
+		var connNum atomic.Int32
+		addr := startMockTCPServer(t, nil, func(c net.Conn) {
+			n := connNum.Add(1)
+			if acceptMockHandshake(t, c, fmt.Sprintf("sess-buf-%d", n)) == nil {
+				return
+			}
+			if n == 1 {
+				// Burst 4 ACK-required deliveries and immediately close connection.
+				for i := 1; i <= 4; i++ {
+					_ = frame.WriteMessage(c, &pb.ServerFrame{
+						Body: &pb.ServerFrame_Delivery{Delivery: &pb.Delivery{
+							DeliveryId:  fmt.Sprintf("burst-%d", i),
+							AckRequired: true,
+							Event:       &pb.Event{EventId: fmt.Sprintf("burst-ev-%d", i), EventType: "test"},
+						}},
+					}, frame.DefaultMaxFrameBytes)
+				}
+				_ = c.Close()
+				return
+			}
+			_ = frame.WriteMessage(c, &pb.ServerFrame{
+				Body: &pb.ServerFrame_Delivery{Delivery: &pb.Delivery{
+					DeliveryId:  "live-1",
+					AckRequired: true,
+					Event:       &pb.Event{EventId: "live-ev-1", EventType: "test"},
+				}},
+			}, frame.DefaultMaxFrameBytes)
+			var cf pb.ClientFrame
+			_ = frame.ReadMessage(c, &cf, frame.DefaultMaxFrameBytes)
+			_ = frame.ReadMessage(c, &cf, frame.DefaultMaxFrameBytes)
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cl, err := New(addr, func(context.Context) (string, error) { return "tok", nil },
+			WithInsecure(),
+			WithReconnect(BackoffConfig{
+				Initial:    10 * time.Millisecond,
+				Max:        50 * time.Millisecond,
+				Multiplier: 2.0,
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var gotLive atomic.Bool
+		err = cl.Run(ctx, func(hctx context.Context, sess *Session, d *pb.Delivery) error {
+			if err := sess.AckDelivery(hctx, d); err != nil {
+				return err
+			}
+			if d.GetEvent().GetEventId() == "live-ev-1" {
+				gotLive.Store(true)
+				cancel()
+			}
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) || !gotLive.Load() {
+			t.Fatalf("reconnect after buffered burst drop failed: err=%v gotLive=%t", err, gotLive.Load())
+		}
+	})
+}
+
+// Regression test for F-02: short-lived sessions (< ResetAfter) must escalate
+// backoff and honor MaxRetries rather than resetting failures on Initial.
+func TestClientShortLivedSessionsEscalateBackoffAndRespectMaxRetries(t *testing.T) {
+	addr := startMockTCPServer(t, nil, func(c net.Conn) {
+		if acceptMockHandshake(t, c, "sess-flaky") == nil {
+			return
+		}
+		// Survive longer than Initial (10ms) but far less than ResetAfter (500ms).
+		time.Sleep(25 * time.Millisecond)
+		_ = c.Close()
+	})
+
+	var attempts []int
+	var mu sync.Mutex
+	cl, err := New(addr, func(context.Context) (string, error) { return "tok", nil },
+		WithInsecure(),
+		WithReconnect(BackoffConfig{
+			Initial:    10 * time.Millisecond,
+			Max:        100 * time.Millisecond,
+			Multiplier: 2.0,
+			MaxRetries: 2,
+			ResetAfter: 500 * time.Millisecond,
+		}),
+		WithOnReconnectError(func(attempt int, _ error, _ time.Duration) {
+			mu.Lock()
+			attempts = append(attempts, attempt)
+			mu.Unlock()
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err = cl.Run(ctx, func(context.Context, *Session, *pb.Delivery) error { return nil })
+	if !errors.Is(err, ErrMaxRetriesExceeded) {
+		t.Fatalf("want ErrMaxRetriesExceeded for flaky short-lived sessions, got %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fmt.Sprint(attempts) != "[1 2]" {
+		t.Fatalf("expected escalating attempts [1 2], got %v", attempts)
 	}
 }
 

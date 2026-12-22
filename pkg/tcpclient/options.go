@@ -38,6 +38,10 @@ type BackoffConfig struct {
 	// MaxRetries limits consecutive failed attempts before Client.Run gives up.
 	// Zero retries indefinitely until the run context is cancelled.
 	MaxRetries int
+	// ResetAfter is the minimum healthy session duration required before a
+	// disconnect resets the consecutive failure counter back to the first
+	// backoff step. Zero defaults to Max.
+	ResetAfter time.Duration
 }
 
 // DefaultBackoffConfig returns production-oriented reconnect backoff settings.
@@ -47,6 +51,7 @@ func DefaultBackoffConfig() BackoffConfig {
 		Max:        30 * time.Second,
 		Multiplier: 2.0,
 		Jitter:     0.25,
+		ResetAfter: 30 * time.Second,
 	}
 }
 
@@ -63,8 +68,17 @@ func (b BackoffConfig) Validate() error {
 		return errors.New("backoff jitter must be in [0, 1]")
 	case b.MaxRetries < 0:
 		return errors.New("backoff max retries must be >= 0")
+	case b.ResetAfter < 0:
+		return errors.New("backoff reset threshold must be >= 0")
 	}
 	return nil
+}
+
+func (b BackoffConfig) resetThreshold() time.Duration {
+	if b.ResetAfter > 0 {
+		return b.ResetAfter
+	}
+	return b.Max
 }
 
 // Option configures a Session (via Dial) or a managed Client (via New).

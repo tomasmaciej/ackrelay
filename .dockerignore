@@ -3,6 +3,7 @@
 !go.mod
 !go.sum
 !LICENSE
+!NOTICE
 !THIRD_PARTY_LICENSES
 !api/
 !api/**

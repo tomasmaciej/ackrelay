@@ -139,8 +139,10 @@ probe_created=false
 
 # Compare the shipped license texts with the source checkout under test.
 docker cp "$container:/usr/share/doc/ackrelay/LICENSE" "$work_dir/image-license"
+docker cp "$container:/usr/share/doc/ackrelay/NOTICE" "$work_dir/image-notice"
 docker cp "$container:/usr/share/doc/ackrelay/THIRD_PARTY_LICENSES" "$work_dir/image-third-party"
 cmp LICENSE "$work_dir/image-license"
+cmp NOTICE "$work_dir/image-notice"
 cmp THIRD_PARTY_LICENSES "$work_dir/image-third-party"
 printf 'PASS: embedded license files\n'
 

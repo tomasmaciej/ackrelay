@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"io"
@@ -21,39 +22,14 @@ import (
 	"github.com/tomasmaciej/ackrelay/pkg/client"
 	g "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
-func TestGatewayClientDynamicTokenRotationWithoutReconnect(t *testing.T) {
-	dir := t.TempDir()
-	serverCert, serverKey, serverTLS := generateCertFiles(t, dir, "server", 71)
-	tok1 := strings.Repeat("a", 32)
-	tok2 := strings.Repeat("b", 32)
-
-	base := devConfig(t)
+func startCustomGateway(t *testing.T, base config.Config, tlsCfg *tls.Config, opts Options) *testGateway {
+	t.Helper()
 	base.AdminAddr = "127.0.0.1:0"
 	base.ShutdownTimeout = 8 * time.Second
-	base.ServiceToken = ""
-	base.ServiceTokens = []string{tok1}
-	for _, e := range []*config.Endpoint{&base.GRPC, &base.HTTP, &base.TCP} {
-		e.Insecure = false
-		e.CertFile = serverCert
-		e.KeyFile = serverKey
-	}
-
-	var mu sync.Mutex
-	current := base
-	reloadCh := make(chan struct{}, 1)
-	reloadDone := make(chan error, 1)
-	opts := Options{
-		Reload: reloadCh,
-		LoadConfig: func() (config.Config, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			return current, nil
-		},
-		OnReload: func(err error) { reloadDone <- err },
-	}
 
 	ctx, cancelRequests := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancelRequests)
@@ -82,7 +58,7 @@ func TestGatewayClientDynamicTokenRotationWithoutReconnect(t *testing.T) {
 		}
 	})
 
-	gw := &testGateway{ctx: ctx, cancel: cancelApp, done: done, tls: serverTLS}
+	gw := &testGateway{ctx: ctx, cancel: cancelApp, done: done, tls: tlsCfg}
 	for _, p := range []*string{&gw.grpc, &gw.web, &gw.tcp, &gw.admin} {
 		select {
 		case *p = <-bound:
@@ -106,6 +82,37 @@ func TestGatewayClientDynamicTokenRotationWithoutReconnect(t *testing.T) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+	return gw
+}
+
+func TestGatewayClientDynamicTokenRotationWithoutReconnect(t *testing.T) {
+	dir := t.TempDir()
+	serverCert, serverKey, serverTLS := generateCertFiles(t, dir, "server", 71)
+	tok1 := strings.Repeat("a", 32)
+	tok2 := strings.Repeat("b", 32)
+
+	base := devConfig(t)
+	base.ServiceToken = ""
+	base.ServiceTokens = []string{tok1}
+	for _, e := range []*config.Endpoint{&base.GRPC, &base.HTTP, &base.TCP} {
+		e.Insecure = false
+		e.CertFile = serverCert
+		e.KeyFile = serverKey
+	}
+
+	var mu sync.Mutex
+	current := base
+	reloadCh := make(chan struct{}, 1)
+	reloadDone := make(chan error, 1)
+	gw := startCustomGateway(t, base, serverTLS, Options{
+		Reload: reloadCh,
+		LoadConfig: func() (config.Config, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return current, nil
+		},
+		OnReload: func(err error) { reloadDone <- err },
+	})
 
 	dt, err := client.NewDynamicToken(tok1)
 	if err != nil {
@@ -137,9 +144,15 @@ func TestGatewayClientDynamicTokenRotationWithoutReconnect(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reload failed: %v", err)
 			}
-		case <-ctx.Done():
+		case <-gw.ctx.Done():
 			t.Fatal("reload timeout")
 		}
+	}
+
+	// Verify pre-existing outgoing authorization metadata is replaced cleanly.
+	staleAuthCtx := metadata.NewOutgoingContext(gw.ctx, metadata.Pairs("authorization", "Bearer stale-header", "x-trace", "ok"))
+	if h, err := backend.Health(staleAuthCtx, &pb.HealthRequest{}); err != nil || !h.GetReady() {
+		t.Fatalf("Health with pre-existing authorization metadata failed: %v %v", h, err)
 	}
 
 	// Connect a WebSocket client using a ticket minted with tok1.
@@ -184,13 +197,13 @@ func TestGatewayClientDynamicTokenRotationWithoutReconnect(t *testing.T) {
 	if err := dt.Set(tok1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := backend.Health(ctx, &pb.HealthRequest{}); status.Code(err) != codes.Unauthenticated {
+	if _, err := backend.Health(gw.ctx, &pb.HealthRequest{}); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("expected Unauthenticated for retired token, got %v", err)
 	}
 	if err := dt.Set(tok2); err != nil {
 		t.Fatal(err)
 	}
-	if h, err := backend.Health(ctx, &pb.HealthRequest{}); err != nil || !h.GetReady() {
+	if h, err := backend.Health(gw.ctx, &pb.HealthRequest{}); err != nil || !h.GetReady() {
 		t.Fatalf("health after restoring active token: %v %v", h, err)
 	}
 	if got := dials.Load(); got != 1 {
@@ -218,8 +231,6 @@ func TestGatewayClientMTLSAndPresenceAllE2E(t *testing.T) {
 	}
 
 	base := devConfig(t)
-	base.AdminAddr = "127.0.0.1:0"
-	base.ShutdownTimeout = 8 * time.Second
 	for _, e := range []*config.Endpoint{&base.GRPC, &base.HTTP, &base.TCP} {
 		e.Insecure = false
 		e.CertFile = serverCert
@@ -227,57 +238,7 @@ func TestGatewayClientMTLSAndPresenceAllE2E(t *testing.T) {
 	}
 	base.GRPC.ClientCAFile = ca.file
 
-	ctx, cancelRequests := context.WithTimeout(context.Background(), 20*time.Second)
-	t.Cleanup(cancelRequests)
-	appCtx, cancelApp := context.WithCancel(ctx)
-	bound := make(chan string, 4)
-	done := make(chan error, 1)
-	go func() {
-		done <- runWithOptions(appCtx, base, slog.New(slog.NewTextHandler(io.Discard, nil)), func(network, addr string) (net.Listener, error) {
-			l, err := net.Listen(network, addr)
-			if err == nil {
-				bound <- l.Addr().String()
-			}
-			return l, err
-		}, Options{})
-	}()
-	t.Cleanup(func() {
-		cancelApp()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Error(err)
-			}
-		case <-time.After(10 * time.Second):
-			t.Error("gateway shutdown timeout")
-		}
-	})
-
-	gw := &testGateway{ctx: ctx, cancel: cancelApp, done: done, tls: serverTLS}
-	for _, p := range []*string{&gw.grpc, &gw.web, &gw.tcp, &gw.admin} {
-		select {
-		case *p = <-bound:
-		case <-ctx.Done():
-			t.Fatal("bind timeout")
-		}
-	}
-	hc := &http.Client{Timeout: 200 * time.Millisecond}
-	defer hc.CloseIdleConnections()
-	for {
-		r, err := hc.Get("http://" + gw.admin + "/readyz")
-		if err == nil {
-			r.Body.Close()
-			if r.StatusCode == 204 {
-				break
-			}
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("readiness timeout")
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-
+	gw := startCustomGateway(t, base, serverTLS, Options{})
 	backend, err := client.NewWithOptions(
 		gw.grpc,
 		client.WithServiceToken(base.ServiceToken),
@@ -297,7 +258,7 @@ func TestGatewayClientMTLSAndPresenceAllE2E(t *testing.T) {
 	}
 
 	gotIDs := make(map[string]struct{}, 3)
-	for sess, err := range backend.PresenceAll(ctx, &pb.PresenceRequest{
+	for sess, err := range backend.PresenceAll(gw.ctx, &pb.PresenceRequest{
 		Target:   &pb.Target{UserId: "test"},
 		PageSize: 1,
 	}) {

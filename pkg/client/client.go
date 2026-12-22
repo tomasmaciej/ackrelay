@@ -62,24 +62,23 @@ func newClient(c Config, limits MessageLimits, defaultTimeout time.Duration, ext
 		creds = credentials.NewTLS(tc)
 	}
 
-	dialOpts := make([]grpc.DialOption, 0, len(extraDialOpts)+4)
+	dialOpts := make([]grpc.DialOption, 0, len(extraDialOpts)+5)
+	if defaultTimeout > 0 {
+		dialOpts = append(dialOpts, grpc.WithChainUnaryInterceptor(defaultTimeoutInterceptor(defaultTimeout)))
+	}
+	dialOpts = append(dialOpts, extraDialOpts...)
 	dialOpts = append(dialOpts,
+		grpc.WithChainUnaryInterceptor(stripAuthorizationInterceptor),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(limits.MaxRecvBytes),
 			grpc.MaxCallSendMsgSize(limits.MaxSendBytes),
 		),
-	)
-	dialOpts = append(dialOpts, extraDialOpts...)
-	dialOpts = append(dialOpts,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithPerRPCCredentials(tokenCredentials{
 			provider:   c.tokenProvider(),
 			requireTLS: !c.Insecure,
 		}),
 	)
-	if defaultTimeout > 0 {
-		dialOpts = append(dialOpts, grpc.WithChainUnaryInterceptor(defaultTimeoutInterceptor(defaultTimeout)))
-	}
 
 	conn, err := grpc.NewClient(c.Address, dialOpts...)
 	if err != nil {
@@ -88,4 +87,10 @@ func newClient(c Config, limits MessageLimits, defaultTimeout time.Duration, ext
 	return &Client{NotificationGatewayServiceClient: pb.NewNotificationGatewayServiceClient(conn), conn: conn}, nil
 }
 
-func (c *Client) Close() error { return c.conn.Close() }
+// Close closes the underlying gRPC client connection. Safe to call on nil.
+func (c *Client) Close() error {
+	if c == nil || c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
