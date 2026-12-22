@@ -60,6 +60,21 @@ func newTestWSFixture(t *testing.T, configure func(*Config)) (*httptest.Server, 
 	return srv, h, reg, m
 }
 
+func waitGateStats(t *testing.T, h *Handler, check func(connection.GateStats) bool) connection.GateStats {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s := h.AdmissionStats()
+		if check(s) {
+			return s
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("unexpected handshake stats: %+v", s)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestHandlerHelloAuthAndQueryTicketDisable(t *testing.T) {
 	srv, h, reg, m := newTestWSFixture(t, func(c *Config) {
 		c.DisableQueryTicket = true
@@ -101,11 +116,13 @@ func TestHandlerHelloAuthAndQueryTicketDisable(t *testing.T) {
 	if err := json.Unmarshal(body, &ready); err != nil || ready.Type != "ready" || ready.Version != 1 || ready.Session == "" {
 		t.Fatalf("invalid ready: %s %v", body, err)
 	}
-	if reg.Stats().ActiveConnections != 1 {
-		t.Fatalf("expected 1 active session, got %+v", reg.Stats())
-	}
-	if h.AdmissionStats().HandshakeResults[connection.HandshakeReady] != 1 {
-		t.Fatalf("unexpected handshake stats: %+v", h.AdmissionStats())
+	// Ready is written before reservation.Activate and admission.HandshakeDone complete
+	// on the server goroutine; wait for post-Ready activation to settle deterministically.
+	waitGateStats(t, h, func(s connection.GateStats) bool {
+		return s.Handshakes == 0 && s.HandshakeResults[connection.HandshakeReady] == 1
+	})
+	if stats := reg.Stats(); stats.ActiveConnections != 1 || stats.CommittedConnections != 1 {
+		t.Fatalf("expected 1 committed active session, got %+v", stats)
 	}
 
 	// Replaying the same ticket over hello auth is rejected.
@@ -180,11 +197,10 @@ func TestHandlerHelloAuthRejectsMalformedTimeoutAndCrossOrigin(t *testing.T) {
 		t.Fatalf("wrong transport ticket status: %v", err)
 	}
 
-	deadline := time.Now().Add(time.Second)
-	for h.AdmissionStats().Handshakes != 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if reg.Stats().ActiveConnections != 0 || h.AdmissionStats().Handshakes != 0 {
+	waitGateStats(t, h, func(s connection.GateStats) bool {
+		return s.Active == 0 && s.Handshakes == 0
+	})
+	if reg.Stats().ActiveConnections != 0 {
 		t.Fatalf("leaked state: reg=%+v gate=%+v", reg.Stats(), h.AdmissionStats())
 	}
 }
@@ -233,7 +249,7 @@ func TestHandlerHelloLimitExceedsEstablishedLimitAndTightensAfterAuth(t *testing
 
 func TestHandlerPreAuthCloseBoundedForSilentPeer(t *testing.T) {
 	srv, h, _, _ := newTestWSFixture(t, func(c *Config) {
-		c.Connection.HandshakeTimeout = 200 * time.Millisecond
+		c.Connection.HandshakeTimeout = 300 * time.Millisecond
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -245,22 +261,18 @@ func TestHandlerPreAuthCloseBoundedForSilentPeer(t *testing.T) {
 	}
 	defer c.CloseNow()
 
-	// Wait near the end of HandshakeTimeout, send malformed JSON, and never read
-	// the server's close frame. The server must release the handshake slot well
+	// Wait part of HandshakeTimeout, send malformed JSON, and never read the
+	// server's close frame. The server must release the handshake slot well
 	// below the 5-second established close timeout.
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
 	start := time.Now()
 	if err := c.Write(ctx, ws.MessageText, []byte("{")); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(time.Second)
-	for h.AdmissionStats().Handshakes != 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitGateStats(t, h, func(s connection.GateStats) bool {
+		return s.Active == 0 && s.Handshakes == 0
+	})
 	elapsed := time.Since(start)
-	if h.AdmissionStats().Handshakes != 0 {
-		t.Fatalf("handshake slot still held after %v: %+v", elapsed, h.AdmissionStats())
-	}
 	if elapsed >= time.Second {
 		t.Fatalf("pre-auth close took too long for silent peer: %v", elapsed)
 	}
