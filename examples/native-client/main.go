@@ -1,19 +1,18 @@
 package main
 
 import (
-	"crypto/tls"
-	"crypto/x509"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
-	"net"
 	"os"
-	"time"
+	"os/signal"
+	"syscall"
 
 	pb "github.com/tomasmaciej/ackrelay/api/gen/notification/v1"
 	frame "github.com/tomasmaciej/ackrelay/pkg/protocol/tcp"
-	"google.golang.org/protobuf/proto"
+	"github.com/tomasmaciej/ackrelay/pkg/tcpclient"
 )
 
 func main() {
@@ -22,105 +21,58 @@ func main() {
 		os.Exit(1)
 	}
 }
+
 func run() error {
 	addr := flag.String("addr", "127.0.0.1:9000", "gateway address")
 	insecure := flag.Bool("insecure", false, "allow plaintext (development only)")
-	ca := flag.String("ca", "", "additional trusted CA PEM file")
+	ca := flag.String("ca", "", "trusted CA PEM file for TLS verification")
 	maxFrameBytes := flag.Uint("max-frame-bytes", uint(frame.DefaultMaxFrameBytes), "maximum frame payload size")
 	flag.Parse()
 	if *maxFrameBytes == 0 || uint64(*maxFrameBytes) > uint64(^uint32(0)) {
 		return errors.New("invalid max-frame-bytes")
 	}
-	limit := uint32(*maxFrameBytes)
 	ticket := os.Getenv("ACKRELAY_TICKET")
 	if ticket == "" {
 		return errors.New("set ACKRELAY_TICKET")
 	}
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	var c net.Conn
-	var err error
+
+	opts := []tcpclient.Option{
+		tcpclient.WithMaxFrameBytes(uint32(*maxFrameBytes)),
+		tcpclient.WithOnConnect(func(sessionID string) {
+			fmt.Println("ready", sessionID)
+		}),
+	}
 	if *insecure {
 		if *ca != "" {
 			return errors.New("CA conflicts with plaintext")
 		}
-		c, err = dialer.Dial("tcp", *addr)
-	} else {
-		tc := &tls.Config{MinVersion: tls.VersionTLS13}
-		if *ca != "" {
-			roots, e := x509.SystemCertPool()
-			if e != nil {
-				return e
-			}
-			b, e := os.ReadFile(*ca)
-			if e != nil {
-				return e
-			}
-			if !roots.AppendCertsFromPEM(b) {
-				return errors.New("invalid CA PEM")
-			}
-			tc.RootCAs = roots
-		}
-		c, err = tls.DialWithDialer(dialer, "tcp", *addr, tc)
+		opts = append(opts, tcpclient.WithInsecure())
+	} else if *ca != "" {
+		opts = append(opts, tcpclient.WithRootCA(*ca))
 	}
+
+	// Single-use ticket from environment; production services should fetch a
+	// fresh ticket from their backend on each call and enable WithDefaultReconnect().
+	cl, err := tcpclient.New(*addr, func(context.Context) (string, error) {
+		return ticket, nil
+	}, opts...)
 	if err != nil {
 		return err
 	}
-	defer c.Close()
-	send := func(m proto.Message) error {
-		if e := c.SetWriteDeadline(time.Now().Add(5 * time.Second)); e != nil {
-			return e
-		}
-		return frame.WriteMessage(c, m, limit)
-	}
-	if err = send(&pb.ClientHello{ProtocolVersion: frame.ProtocolVersion, Ticket: ticket}); err != nil {
-		return err
-	}
-	ready := false
-	for {
-		timeout := 60 * time.Second
-		if !ready {
-			timeout = 5 * time.Second
-		}
-		if err = c.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	err = cl.Run(ctx, func(ctx context.Context, sess *tcpclient.Session, d *pb.Delivery) error {
+		if err := handleEvent(d.GetEvent()); err != nil {
 			return err
 		}
-		var f pb.ServerFrame
-		if e := frame.ReadMessage(c, &f, limit); e != nil {
-			return e
-		}
-		if !ready {
-			r := f.GetReady()
-			if r == nil || r.ProtocolVersion != frame.ProtocolVersion || r.SessionId == "" {
-				return errors.New("invalid Ready")
-			}
-			ready = true
-			fmt.Println("ready", r.SessionId)
-			continue
-		}
-		switch v := f.Body.(type) {
-		case *pb.ServerFrame_Ping:
-			if v.Ping == nil {
-				return errors.New("invalid ping")
-			}
-			err = send(&pb.ClientFrame{Body: &pb.ClientFrame_Pong{Pong: &pb.Pong{Nonce: v.Ping.Nonce}}})
-		case *pb.ServerFrame_Delivery:
-			d := v.Delivery
-			if d == nil || d.DeliveryId == "" {
-				return errors.New("invalid delivery")
-			}
-			if err = handleEvent(d.Event); err != nil {
-				return err
-			}
-			if d.AckRequired {
-				err = send(&pb.ClientFrame{Body: &pb.ClientFrame_Ack{Ack: &pb.Ack{DeliveryId: d.DeliveryId, EventId: d.Event.EventId}}})
-			}
-		default:
-			return errors.New("unexpected server frame")
-		}
-		if err != nil {
-			return err
-		}
+		return sess.AckDelivery(ctx, d)
+	})
+	if errors.Is(err, context.Canceled) {
+		return nil
 	}
+	return err
 }
 
 // Replace this demonstration with durable or idempotent application processing before acknowledging.
