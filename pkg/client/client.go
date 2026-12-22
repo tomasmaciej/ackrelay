@@ -2,6 +2,8 @@ package client
 
 import (
 	"crypto/tls"
+	"errors"
+	"time"
 
 	pb "github.com/tomasmaciej/ackrelay/api/gen/notification/v1"
 
@@ -20,6 +22,28 @@ func New(c Config) (*Client, error) { return NewWithLimits(c, DefaultMessageLimi
 
 // NewWithLimits sets default RPC message limits; individual calls may override them.
 func NewWithLimits(c Config, limits MessageLimits) (*Client, error) {
+	return newClient(c, limits, 0, nil)
+}
+
+// NewWithOptions creates a lazy gRPC connection configured via functional options.
+// Verified TLS 1.3 using the system root pool is enabled by default.
+func NewWithOptions(addr string, opts ...Option) (*Client, error) {
+	cfg := clientOptions{
+		cfg:    Config{Address: addr},
+		limits: DefaultMessageLimits(),
+	}
+	for _, opt := range opts {
+		if opt == nil {
+			return nil, errors.New("client option must not be nil")
+		}
+		if err := opt(&cfg); err != nil {
+			return nil, err
+		}
+	}
+	return newClient(cfg.cfg, cfg.limits, cfg.defaultTimeout, cfg.dialOpts)
+}
+
+func newClient(c Config, limits MessageLimits, defaultTimeout time.Duration, extraDialOpts []grpc.DialOption) (*Client, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -37,10 +61,31 @@ func NewWithLimits(c Config, limits MessageLimits) (*Client, error) {
 		tc.MinVersion = tls.VersionTLS13
 		creds = credentials.NewTLS(tc)
 	}
-	conn, err := grpc.NewClient(c.Address, grpc.WithTransportCredentials(creds), grpc.WithUnaryInterceptor(authInterceptor(c.ServiceToken)), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(limits.MaxRecvBytes), grpc.MaxCallSendMsgSize(limits.MaxSendBytes)))
+
+	dialOpts := make([]grpc.DialOption, 0, len(extraDialOpts)+4)
+	dialOpts = append(dialOpts,
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallRecvMsgSize(limits.MaxRecvBytes),
+			grpc.MaxCallSendMsgSize(limits.MaxSendBytes),
+		),
+	)
+	dialOpts = append(dialOpts, extraDialOpts...)
+	dialOpts = append(dialOpts,
+		grpc.WithTransportCredentials(creds),
+		grpc.WithPerRPCCredentials(tokenCredentials{
+			provider:   c.tokenProvider(),
+			requireTLS: !c.Insecure,
+		}),
+	)
+	if defaultTimeout > 0 {
+		dialOpts = append(dialOpts, grpc.WithChainUnaryInterceptor(defaultTimeoutInterceptor(defaultTimeout)))
+	}
+
+	conn, err := grpc.NewClient(c.Address, dialOpts...)
 	if err != nil {
 		return nil, err
 	}
 	return &Client{NotificationGatewayServiceClient: pb.NewNotificationGatewayServiceClient(conn), conn: conn}, nil
 }
+
 func (c *Client) Close() error { return c.conn.Close() }
