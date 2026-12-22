@@ -95,10 +95,12 @@ func (c tokenCredentials) RequireTransportSecurity() bool {
 // header from a copy of the metadata so PerRPCCredentials replaces rather than
 // appends to it (preserving v0.2.x behavior without mutating caller metadata).
 func stripAuthorizationInterceptor(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-	if md, ok := metadata.FromOutgoingContext(ctx); ok && len(md.Get("authorization")) > 0 {
-		md = md.Copy()
-		md.Delete("authorization")
-		ctx = metadata.NewOutgoingContext(ctx, md)
+	if ctx != nil {
+		if md, ok := metadata.FromOutgoingContext(ctx); ok && len(md.Get("authorization")) > 0 {
+			md = md.Copy()
+			md.Delete("authorization")
+			ctx = metadata.NewOutgoingContext(ctx, md)
+		}
 	}
 	return invoker(ctx, method, req, reply, cc, opts...)
 }
