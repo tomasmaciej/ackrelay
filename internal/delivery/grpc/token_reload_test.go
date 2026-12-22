@@ -20,8 +20,6 @@ func TestServiceTokenRotationWithoutReconnect(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Insecure = true
 	cfg.ServiceTokens = []string{t1}
-	var prepare func([]string) (func(), error)
-	cfg.PrepareTokens = &prepare
 	srv, err := New(cfg, s.app, s.tickets, s.health)
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +54,7 @@ func TestServiceTokenRotationWithoutReconnect(t *testing.T) {
 	}
 
 	// Invalid rotation must not alter active tokens.
-	if _, err := prepare([]string{"short"}); err == nil {
+	if _, err := srv.PrepareTokens([]string{"short"}); err == nil {
 		t.Fatal("accepted invalid token during rotation")
 	}
 	if c := call(t1); c != codes.OK {
@@ -64,7 +62,7 @@ func TestServiceTokenRotationWithoutReconnect(t *testing.T) {
 	}
 
 	// Overlap phase: both old and new tokens work over the same HTTP/2 connection.
-	apply, err := prepare([]string{t1, t2})
+	apply, err := srv.PrepareTokens([]string{t1, t2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +88,7 @@ func TestServiceTokenRotationWithoutReconnect(t *testing.T) {
 		}()
 	}
 	for i := 0; i < 10; i++ {
-		a, err := prepare([]string{t1, t2})
+		a, err := srv.PrepareTokens([]string{t1, t2})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -99,7 +97,7 @@ func TestServiceTokenRotationWithoutReconnect(t *testing.T) {
 	wg.Wait()
 
 	// Retire old token.
-	apply, err = prepare([]string{t2})
+	apply, err = srv.PrepareTokens([]string{t2})
 	if err != nil {
 		t.Fatal(err)
 	}
