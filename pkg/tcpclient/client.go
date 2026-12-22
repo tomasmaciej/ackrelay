@@ -18,8 +18,10 @@ type TicketProvider func(ctx context.Context) (string, error)
 
 // Handler processes a single received delivery on sess.
 // Call sess.Ack or sess.AckDelivery after successful application processing.
-// Returning a non-nil error stops Client.Run and returns that error after
-// gracefully closing the active session.
+// Returning an error wrapping ErrClosed (for example from AckDelivery when the
+// connection drops mid-handler) is treated as a session disconnect and triggers
+// reconnection when enabled. Returning any other non-nil error stops Client.Run
+// and returns that error after gracefully closing the active session.
 type Handler func(ctx context.Context, sess *Session, delivery *pb.Delivery) error
 
 // Client manages the native TCP session lifecycle, including ticket retrieval,
@@ -50,8 +52,9 @@ func New(addr string, tickets TicketProvider, opts ...Option) (*Client, error) {
 }
 
 // Run connects to the gateway and dispatches incoming deliveries to handler
-// until ctx is cancelled, handler returns an error, or a terminal disconnect
-// occurs (when reconnect is disabled or BackoffConfig.MaxRetries is exceeded).
+// until ctx is cancelled, handler returns a non-ErrClosed error, or a terminal
+// disconnect occurs (when reconnect is disabled or BackoffConfig.MaxRetries is
+// exceeded).
 func (c *Client) Run(ctx context.Context, handler Handler) error {
 	if c == nil {
 		return errors.New("tcpclient: client not initialized")
@@ -111,32 +114,39 @@ func (c *Client) Run(ctx context.Context, handler Handler) error {
 		cancelClose()
 
 		sessErr := sess.Err()
+		handlerClosed := handlerErr != nil && errors.Is(handlerErr, ErrClosed) && ctx.Err() == nil
 		disconnectCause := sessErr
-		if handlerErr != nil {
+		if handlerErr != nil && !handlerClosed {
 			disconnectCause = handlerErr
 		} else if ctx.Err() != nil {
 			disconnectCause = ctx.Err()
+		} else if disconnectCause == nil && handlerClosed {
+			disconnectCause = handlerErr
 		}
 		if c.opts.onDisconnect != nil {
 			c.opts.onDisconnect(sess.SessionID(), disconnectCause)
 		}
 
-		if handlerErr != nil {
+		if handlerErr != nil && !handlerClosed {
 			return handlerErr
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if sessErr == nil {
-			sessErr = io.EOF
+			if handlerClosed {
+				sessErr = handlerErr
+			} else {
+				sessErr = io.EOF
+			}
 		}
 		if !c.opts.reconnect {
 			return sessErr
 		}
 
-		// Reset escalating backoff only when the session stayed healthy long
-		// enough; still apply the first jittered step to prevent thundering herds.
-		if time.Since(connectedAt) >= c.opts.backoff.Initial {
+		// Reset escalating backoff only when the session stayed healthy for
+		// at least ResetAfter (default Max); still wait one jittered Initial step.
+		if time.Since(connectedAt) >= c.opts.backoff.resetThreshold() {
 			failures = 1
 		} else {
 			failures++
@@ -155,6 +165,11 @@ func (c *Client) dispatchSession(ctx context.Context, sess *Session, handler Han
 				return nil
 			}
 			if ctx.Err() != nil {
+				return nil
+			}
+			// Do not invoke handler for buffered ACK-required deliveries after the
+			// transport has already closed, since acknowledging them cannot succeed.
+			if d.GetAckRequired() && sess.isStopped() {
 				return nil
 			}
 			if err := handler(ctx, sess, d); err != nil {
@@ -193,7 +208,7 @@ func (b BackoffConfig) delay(attempt int, random func() float64) time.Duration {
 	scaled := float64(b.Initial) * math.Pow(b.Multiplier, float64(attempt-1))
 	maxFloat := float64(b.Max)
 	var base time.Duration
-	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled >= maxFloat {
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled >= maxFloat || scaled >= float64(math.MaxInt64) {
 		base = b.Max
 	} else {
 		base = time.Duration(scaled)
@@ -209,11 +224,22 @@ func applyJitter(base time.Duration, jitter float64, random func() float64) time
 		return base
 	}
 	r := random()
-	if r < 0 {
+	if math.IsNaN(r) || r <= 0 {
 		r = 0
-	} else if r > 1 {
-		r = 1
+	} else if r >= 1 {
+		return base
 	}
 	factor := (1.0 - jitter) + jitter*r
-	return time.Duration(float64(base) * factor)
+	if factor >= 1.0 {
+		return base
+	}
+	scaled := float64(base) * factor
+	if scaled >= float64(math.MaxInt64) {
+		return base
+	}
+	d := time.Duration(scaled)
+	if d < 0 || d > base {
+		return base
+	}
+	return d
 }

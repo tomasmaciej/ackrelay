@@ -6,6 +6,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 func TestStaticTokenAndPerRPCCredentials(t *testing.T) {
@@ -28,6 +31,29 @@ func TestStaticTokenAndPerRPCCredentials(t *testing.T) {
 	cancel()
 	if _, err := creds.GetRequestMetadata(canceled); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled context: %v", err)
+	}
+}
+
+func TestStripAuthorizationInterceptorPreservesOtherMetadata(t *testing.T) {
+	orig := metadata.Pairs("authorization", "Bearer stale", "trace", "value")
+	ctx := metadata.NewOutgoingContext(context.Background(), orig)
+	called := false
+	err := stripAuthorizationInterceptor(ctx, "method", nil, nil, nil, func(nextCtx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+		called = true
+		md, _ := metadata.FromOutgoingContext(nextCtx)
+		if v := md.Get("authorization"); len(v) != 0 {
+			t.Fatalf("authorization not stripped: %v", v)
+		}
+		if v := md.Get("trace"); len(v) != 1 || v[0] != "value" {
+			t.Fatalf("unrelated metadata altered: %v", v)
+		}
+		return nil
+	})
+	if err != nil || !called {
+		t.Fatalf("err=%v called=%t", err, called)
+	}
+	if md, _ := metadata.FromOutgoingContext(ctx); len(md.Get("authorization")) != 1 || md.Get("authorization")[0] != "Bearer stale" {
+		t.Fatal("caller outgoing metadata was mutated")
 	}
 }
 
@@ -59,7 +85,10 @@ func TestDynamicTokenRotationAndConcurrency(t *testing.T) {
 	}
 	var nilToken *DynamicToken
 	if _, err := nilToken.Token(context.Background()); err == nil {
-		t.Fatal("nil DynamicToken succeeded")
+		t.Fatal("nil DynamicToken.Token succeeded")
+	}
+	if err := nilToken.Set(strings.Repeat("a", 32)); err == nil {
+		t.Fatal("nil DynamicToken.Set succeeded")
 	}
 	if _, err := NewDynamicToken("too-short"); err == nil {
 		t.Fatal("invalid initial token accepted")

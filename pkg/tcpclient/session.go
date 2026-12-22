@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,67 @@ type writeReq struct {
 	ctx   context.Context
 	frame *pb.ClientFrame
 	done  chan error
+}
+
+// ringQueue is a simple circular FIFO buffer that avoids slice backing-array
+// drift under sustained traffic and clears popped slots for garbage collection.
+type ringQueue[T any] struct {
+	buf        []T
+	head, size int
+}
+
+func (q *ringQueue[T]) len() int { return q.size }
+
+func (q *ringQueue[T]) push(v T) {
+	if q.size == len(q.buf) {
+		newCap := len(q.buf) * 2
+		if newCap == 0 {
+			newCap = 8
+		}
+		next := make([]T, newCap)
+		n := copy(next, q.buf[q.head:])
+		copy(next[n:], q.buf[:q.head])
+		q.buf = next
+		q.head = 0
+	}
+	idx := (q.head + q.size) % len(q.buf)
+	q.buf[idx] = v
+	q.size++
+}
+
+func (q *ringQueue[T]) pop() (T, bool) {
+	var zero T
+	if q.size == 0 {
+		return zero, false
+	}
+	v := q.buf[q.head]
+	q.buf[q.head] = zero
+	q.head = (q.head + 1) % len(q.buf)
+	q.size--
+	if q.size == 0 {
+		q.head = 0
+	}
+	return v, true
+}
+
+func (q *ringQueue[T]) drain() []T {
+	if q.size == 0 {
+		return nil
+	}
+	out := make([]T, q.size)
+	for i := range out {
+		out[i], _ = q.pop()
+	}
+	return out
+}
+
+func (q *ringQueue[T]) clear() {
+	var zero T
+	for i := 0; i < q.size; i++ {
+		q.buf[(q.head+i)%len(q.buf)] = zero
+	}
+	q.head = 0
+	q.size = 0
 }
 
 // Session manages a single authenticated native TCP connection.
@@ -37,8 +99,8 @@ type Session struct {
 	deliveries chan *pb.Delivery
 
 	wqMu     sync.Mutex
-	pongs    []uint64
-	acks     []writeReq
+	pongs    ringQueue[uint64]
+	acks     ringQueue[writeReq]
 	closing  bool
 	stopped  bool
 	wqNotify chan struct{}
@@ -50,7 +112,6 @@ type Session struct {
 	stopOnce  sync.Once
 	stop      chan struct{}
 	writeDone chan struct{}
-	readDone  chan struct{}
 	done      chan struct{}
 }
 
@@ -125,7 +186,7 @@ func dialWithOptions(ctx context.Context, addr, ticket string, cfg options) (*Se
 
 	if err := conn.SetDeadline(handshakeDeadline); err != nil {
 		_ = conn.Close()
-		return nil, err
+		return nil, handshakeIOErr(hsCtx, "set handshake deadline", err)
 	}
 	hello := &pb.ClientHello{
 		ProtocolVersion: frame.ProtocolVersion,
@@ -133,19 +194,13 @@ func dialWithOptions(ctx context.Context, addr, ticket string, cfg options) (*Se
 	}
 	if err := frame.WriteMessage(conn, hello, cfg.maxFrameBytes); err != nil {
 		_ = conn.Close()
-		if hsCtx.Err() != nil {
-			return nil, hsCtx.Err()
-		}
-		return nil, fmt.Errorf("tcpclient: send ClientHello: %w", err)
+		return nil, handshakeIOErr(hsCtx, "send ClientHello", err)
 	}
 
 	var readyFrame pb.ServerFrame
 	if err := frame.ReadMessage(conn, &readyFrame, cfg.maxFrameBytes); err != nil {
 		_ = conn.Close()
-		if hsCtx.Err() != nil {
-			return nil, hsCtx.Err()
-		}
-		return nil, fmt.Errorf("tcpclient: read Ready: %w", err)
+		return nil, handshakeIOErr(hsCtx, "read Ready", err)
 	}
 	ready := readyFrame.GetReady()
 	if ready == nil || ready.GetProtocolVersion() != frame.ProtocolVersion || ready.GetSessionId() == "" {
@@ -154,7 +209,7 @@ func dialWithOptions(ctx context.Context, addr, ticket string, cfg options) (*Se
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		_ = conn.Close()
-		return nil, err
+		return nil, handshakeIOErr(hsCtx, "clear handshake deadline", err)
 	}
 	if !stopAbort() || hsCtx.Err() != nil {
 		_ = conn.Close()
@@ -172,7 +227,6 @@ func dialWithOptions(ctx context.Context, addr, ticket string, cfg options) (*Se
 		wqNotify:         make(chan struct{}, 1),
 		stop:             make(chan struct{}),
 		writeDone:        make(chan struct{}),
-		readDone:         make(chan struct{}),
 		done:             make(chan struct{}),
 	}
 	go s.writeLoop()
@@ -216,9 +270,19 @@ func (s *Session) Err() error {
 	return s.termErr
 }
 
+func (s *Session) isStopped() bool {
+	select {
+	case <-s.stop:
+		return true
+	default:
+		return false
+	}
+}
+
 // Ack sends an application-level acknowledgement for deliveryID and eventID.
 // It is safe for concurrent use alongside other Ack calls, automatic Pongs,
 // and Close, and returns once the frame has been written to the socket.
+// Any transport failure writing the frame wraps ErrClosed.
 func (s *Session) Ack(ctx context.Context, deliveryID, eventID string) error {
 	if s == nil {
 		return ErrClosed
@@ -251,11 +315,11 @@ func (s *Session) Ack(ctx context.Context, deliveryID, eventID string) error {
 		s.wqMu.Unlock()
 		return ErrClosed
 	}
-	if len(s.acks) >= s.maxPendingWrites {
+	if s.acks.len() >= s.maxPendingWrites {
 		s.wqMu.Unlock()
 		return ErrWriteQueueFull
 	}
-	s.acks = append(s.acks, req)
+	s.acks.push(req)
 	s.signalWriteLocked()
 	s.wqMu.Unlock()
 
@@ -281,10 +345,16 @@ func (s *Session) AckDelivery(ctx context.Context, delivery *pb.Delivery) error 
 
 // Close rejects new Ack calls, flushes any already-queued outbound frames
 // within ctx, closes the underlying connection (sending TLS close_notify or
-// TCP FIN), and waits for internal goroutines to exit. Close is idempotent.
+// TCP FIN within a bounded write deadline), and waits for internal goroutines
+// to exit. Close is idempotent and deterministically returns nil once closed.
 func (s *Session) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
+	}
+	select {
+	case <-s.done:
+		return nil
+	default:
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -298,9 +368,17 @@ func (s *Session) Close(ctx context.Context) error {
 	var waitErr error
 	select {
 	case <-s.writeDone:
-	case <-ctx.Done():
-		waitErr = ctx.Err()
-		s.abort(waitErr)
+	default:
+		select {
+		case <-s.writeDone:
+		case <-ctx.Done():
+			select {
+			case <-s.writeDone:
+			default:
+				waitErr = ctx.Err()
+				s.abort(waitErr)
+			}
+		}
 	}
 
 	if waitErr == nil {
@@ -309,15 +387,29 @@ func (s *Session) Close(ctx context.Context) error {
 			s.closedByCaller = true
 		}
 		s.errMu.Unlock()
-		s.shutdownTransport()
+		closeDeadline := time.Now().Add(s.writeTimeout)
+		if dl, ok := ctx.Deadline(); ok && dl.Before(closeDeadline) {
+			closeDeadline = dl
+		}
+		s.closeTransport(closeDeadline)
 	}
 
 	select {
 	case <-s.done:
 		return waitErr
-	case <-ctx.Done():
-		s.shutdownTransport()
-		return ctx.Err()
+	default:
+		select {
+		case <-s.done:
+			return waitErr
+		case <-ctx.Done():
+			select {
+			case <-s.done:
+				return waitErr
+			default:
+				s.closeTransport(time.Now())
+				return ctx.Err()
+			}
+		}
 	}
 }
 
@@ -334,12 +426,10 @@ func (s *Session) enqueuePong(nonce uint64) {
 	if s.stopped || s.closing {
 		return
 	}
-	if len(s.pongs) >= maxQueuedPongs {
-		copy(s.pongs, s.pongs[1:])
-		s.pongs[len(s.pongs)-1] = nonce
-	} else {
-		s.pongs = append(s.pongs, nonce)
+	if s.pongs.len() >= maxQueuedPongs {
+		_, _ = s.pongs.pop()
 	}
+	s.pongs.push(nonce)
 	s.signalWriteLocked()
 }
 
@@ -351,20 +441,23 @@ func (s *Session) fail(err error) {
 		}
 		s.errMu.Unlock()
 	}
-	s.shutdownTransport()
+	s.closeTransport(time.Now())
 }
 
 func (s *Session) abort(err error) {
 	s.fail(err)
 }
 
-func (s *Session) shutdownTransport() {
+// closeTransport marks the session stopped, bounds any TLS close_notify write
+// via writeDeadline, and closes the underlying socket once.
+func (s *Session) closeTransport(writeDeadline time.Time) {
 	s.wqMu.Lock()
 	s.stopped = true
 	s.signalWriteLocked()
 	s.wqMu.Unlock()
 	s.stopOnce.Do(func() {
 		close(s.stop)
+		_ = s.conn.SetWriteDeadline(writeDeadline)
 		_ = s.conn.Close()
 	})
 }
@@ -372,7 +465,6 @@ func (s *Session) shutdownTransport() {
 func (s *Session) readLoop() {
 	defer func() {
 		close(s.deliveries)
-		close(s.readDone)
 		<-s.writeDone
 		close(s.done)
 	}()
@@ -426,19 +518,13 @@ func (s *Session) writeLoop() {
 	for {
 		s.wqMu.Lock()
 		if s.stopped {
-			rem := s.acks
-			s.acks = nil
-			s.pongs = nil
+			rem := s.acks.drain()
+			s.pongs.clear()
 			s.wqMu.Unlock()
 			failRemaining(rem)
 			return
 		}
-		if len(s.pongs) > 0 {
-			nonce := s.pongs[0]
-			s.pongs = s.pongs[1:]
-			if len(s.pongs) == 0 {
-				s.pongs = nil
-			}
+		if nonce, ok := s.pongs.pop(); ok {
 			s.wqMu.Unlock()
 			pongFrame := &pb.ClientFrame{Body: &pb.ClientFrame_Pong{Pong: &pb.Pong{Nonce: nonce}}}
 			if err := s.writeFrame(pongFrame); err != nil {
@@ -446,20 +532,14 @@ func (s *Session) writeLoop() {
 			}
 			continue
 		}
-		if len(s.acks) > 0 {
-			req := s.acks[0]
-			s.acks[0] = writeReq{}
-			s.acks = s.acks[1:]
-			if len(s.acks) == 0 {
-				s.acks = nil
-			}
+		if req, ok := s.acks.pop(); ok {
 			s.wqMu.Unlock()
 			if err := req.ctx.Err(); err != nil {
 				req.done <- err
 				continue
 			}
 			if err := s.writeFrame(req.frame); err != nil {
-				req.done <- err
+				req.done <- fmt.Errorf("%w: %w", ErrClosed, err)
 				s.fail(err)
 				continue
 			}
@@ -484,4 +564,22 @@ func (s *Session) writeFrame(msg *pb.ClientFrame) error {
 		return err
 	}
 	return frame.WriteMessage(s.conn, msg, s.maxFrameBytes)
+}
+
+// handshakeIOErr normalizes handshake I/O errors when both conn.SetDeadline and
+// context.WithDeadline target the same handshakeDeadline. If the netpoller
+// timer fires slightly before the context timer updates hsCtx.Err(), a socket
+// deadline timeout is still returned deterministically as context.DeadlineExceeded.
+func handshakeIOErr(hsCtx context.Context, stage string, err error) error {
+	if ctxErr := hsCtx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return context.DeadlineExceeded
+	}
+	return fmt.Errorf("tcpclient: %s: %w", stage, err)
 }

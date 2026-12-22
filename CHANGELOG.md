@@ -14,7 +14,7 @@ This release focuses on developer experience (DX), expanding the public Go backe
 - Added `pkg/tcpclient` built directly on `pkg/protocol/tcp`, providing `Dial` / `*Session` for single authenticated connections and `New` / `(*Client).Run` for managed delivery loops.
 - Enforced verified TLS 1.3 by default (`WithRootCA`, `WithTLSConfig`, explicit `WithInsecure` for local development), `ClientHello` -> `Ready` handshake timeout enforcement, per-frame read deadlines for silent peer detection, and bounded delivery channel backpressure (`WithDeliveryBuffer`).
 - Serialized all outbound socket writes on an internal writer goroutine with automatic `Ping`/`Pong` keepalive prioritized over application `Ack` / `AckDelivery` frames, plus graceful idempotent `Close(ctx)` draining queued writes and background goroutines.
-- Added optional automatic reconnection (`WithReconnect(BackoffConfig)` / `WithDefaultReconnect()`) with overflow-safe exponential backoff, jitter, `MaxRetries`, lifecycle hooks (`WithOnConnect`, `WithOnDisconnect`, `WithOnReconnectError`), and fresh single-use ticket retrieval via `TicketProvider`.
+- Added optional automatic reconnection (`WithReconnect(BackoffConfig)` / `WithDefaultReconnect()`) with overflow-safe exponential backoff, jitter, `ResetAfter` stability threshold, `MaxRetries`, lifecycle hooks (`WithOnConnect`, `WithOnDisconnect`, `WithOnReconnectError`), reconnect-safe `ErrClosed` handling during `handler` execution, and fresh single-use ticket retrieval via `TicketProvider`.
 
 ### Internal core architecture
 - Introduced `internal/delivery/grpc.Server` wrapping `*google.golang.org/grpc.Server` with `Serve`, `GracefulStop`, `Stop`, `AdmissionStats`, and `PrepareTokens` methods (matching `tcp.Server` and `websocket.Handler`), removing out-parameter callbacks from `internal/delivery/grpc.Config`.
@@ -23,7 +23,7 @@ This release focuses on developer experience (DX), expanding the public Go backe
 ### Examples & documentation
 - Updated `examples/go-backend` to use `client.NewWithOptions`, added `-ca`/`-cert`/`-key` TLS/mTLS flags, and added the `presence` command using `PresenceAll`.
 - Simplified `examples/native-client` to use `pkg/tcpclient` with graceful `SIGINT`/`SIGTERM` shutdown.
-- Updated `README.md`, `docs/protocols.md`, and `docs/deployment.md` for `v0.3.0`.
+- Updated `README.md`, `docs/protocols.md`, and `docs/deployment.md` for `v0.3.0`, and moved copyright attribution into a dedicated `NOTICE` file alongside the canonical Apache-2.0 `LICENSE` (shipped in the container image).
 
 ## v0.2.0
 

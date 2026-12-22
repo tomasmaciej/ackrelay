@@ -1,19 +1,17 @@
 package config
 
 import (
-	"bytes"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"slices"
 	"sync/atomic"
+
+	"github.com/tomasmaciej/ackrelay/internal/security"
 )
 
-const maxTLSFileBytes = 1 << 20
+const maxTLSFileBytes = security.MaxTLSFileBytes
 
 type tlsState struct {
 	cert      *tls.Certificate
@@ -28,45 +26,9 @@ type CertReloader struct {
 	state      atomic.Pointer[tlsState]
 }
 
-func readBoundedTLSFile(path, label string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", label, err)
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxTLSFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", label, err)
-	}
-	if len(data) > maxTLSFileBytes {
-		return nil, fmt.Errorf("%s exceeds size limit", label)
-	}
-	return data, nil
-}
-
 // LoadCertificate reads, validates and parses the leaf of a PEM key pair.
 func LoadCertificate(certFile, keyFile string) (*tls.Certificate, error) {
-	certPEM, err := readBoundedTLSFile(certFile, "TLS certificate file")
-	if err != nil {
-		return nil, err
-	}
-	keyPEM, err := readBoundedTLSFile(keyFile, "TLS key file")
-	if err != nil {
-		return nil, err
-	}
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return nil, err
-	}
-	if len(cert.Certificate) == 0 {
-		return nil, errors.New("TLS certificate chain is empty")
-	}
-	leaf, err := x509.ParseCertificate(cert.Certificate[0])
-	if err != nil {
-		return nil, fmt.Errorf("parse TLS leaf certificate: %w", err)
-	}
-	cert.Leaf = leaf
-	return &cert, nil
+	return security.LoadCertificate(certFile, keyFile, "TLS")
 }
 
 // LoadClientCAs strictly parses a PEM bundle containing one or more X.509 CA
@@ -74,36 +36,7 @@ func LoadCertificate(certFile, keyFile string) (*tls.Certificate, error) {
 // PEM blocks are rejected so a partially damaged CA bundle cannot silently
 // degrade trust validation.
 func LoadClientCAs(caFile string) (*x509.CertPool, error) {
-	data, err := readBoundedTLSFile(caFile, "client CA file")
-	if err != nil {
-		return nil, err
-	}
-	pool := x509.NewCertPool()
-	count := 0
-	rest := data
-	for {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			return nil, fmt.Errorf("client CA bundle contains unexpected PEM block %q", block.Type)
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("parse client CA certificate: %w", err)
-		}
-		pool.AddCert(cert)
-		count++
-	}
-	if len(bytes.TrimSpace(rest)) > 0 {
-		return nil, errors.New("client CA bundle contains trailing or truncated PEM data")
-	}
-	if count == 0 {
-		return nil, errors.New("client CA bundle contains no certificates")
-	}
-	return pool, nil
+	return security.LoadCAPool(caFile, "client CA")
 }
 
 // NewCertReloader loads the initial certificate pair for dynamic TLS serving.

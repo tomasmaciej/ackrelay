@@ -27,7 +27,7 @@ LABEL org.opencontainers.image.title="AckRelay" \
       org.opencontainers.image.source="https://github.com/tomasmaciej/ackrelay" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=build /ackrelay /usr/local/bin/ackrelay
-COPY LICENSE THIRD_PARTY_LICENSES /usr/share/doc/ackrelay/
+COPY LICENSE NOTICE THIRD_PARTY_LICENSES /usr/share/doc/ackrelay/
 USER 65532:65532
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/ackrelay"]

@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 
 	"github.com/tomasmaciej/ackrelay/internal/security"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 // TokenProvider returns the active gRPC service token for an outgoing RPC.
@@ -40,6 +42,9 @@ func NewDynamicToken(initial string) (*DynamicToken, error) {
 // Set validates token and atomically replaces the active token.
 // On validation failure, the previously stored token remains unchanged.
 func (t *DynamicToken) Set(token string) error {
+	if t == nil {
+		return errors.New("dynamic token not initialized")
+	}
 	if !security.ValidServiceToken(token) {
 		return errors.New("invalid service token")
 	}
@@ -84,4 +89,16 @@ func (c tokenCredentials) GetRequestMetadata(ctx context.Context, _ ...string) (
 
 func (c tokenCredentials) RequireTransportSecurity() bool {
 	return c.requireTLS
+}
+
+// stripAuthorizationInterceptor removes any pre-existing outgoing authorization
+// header from a copy of the metadata so PerRPCCredentials replaces rather than
+// appends to it (preserving v0.2.x behavior without mutating caller metadata).
+func stripAuthorizationInterceptor(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	if md, ok := metadata.FromOutgoingContext(ctx); ok && len(md.Get("authorization")) > 0 {
+		md = md.Copy()
+		md.Delete("authorization")
+		ctx = metadata.NewOutgoingContext(ctx, md)
+	}
+	return invoker(ctx, method, req, reply, cc, opts...)
 }

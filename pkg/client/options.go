@@ -19,15 +19,21 @@ type clientOptions struct {
 	defaultTimeout time.Duration
 	dialOpts       []grpc.DialOption
 
-	hasCustomTLS bool
-	hasRootCA    bool
-	hasMTLS      bool
+	hasServiceToken  bool
+	hasTokenProvider bool
+	hasCustomTLS     bool
+	hasRootCA        bool
+	hasMTLS          bool
 }
 
 // WithServiceToken configures a static gRPC service token.
 // Cannot be combined with WithTokenProvider.
 func WithServiceToken(token string) Option {
 	return func(o *clientOptions) error {
+		if o.hasTokenProvider {
+			return errors.New("cannot combine WithServiceToken with WithTokenProvider")
+		}
+		o.hasServiceToken = true
 		o.cfg.ServiceToken = token
 		return nil
 	}
@@ -40,6 +46,10 @@ func WithTokenProvider(provider TokenProvider) Option {
 		if provider == nil {
 			return errors.New("token provider must not be nil")
 		}
+		if o.hasServiceToken {
+			return errors.New("cannot combine WithTokenProvider with WithServiceToken")
+		}
+		o.hasTokenProvider = true
 		o.cfg.TokenProvider = provider
 		return nil
 	}
@@ -128,7 +138,9 @@ func WithMessageLimits(limits MessageLimits) Option {
 }
 
 // WithTimeout configures a default per-RPC timeout applied only when the
-// caller's context does not already carry a deadline.
+// caller's context does not already carry a deadline. It runs before custom
+// unary interceptors supplied via WithDialOptions so observability interceptors
+// observe the effective deadline.
 func WithTimeout(d time.Duration) Option {
 	return func(o *clientOptions) error {
 		if d <= 0 {
@@ -140,8 +152,8 @@ func WithTimeout(d time.Duration) Option {
 }
 
 // WithDialOptions appends custom gRPC dial options such as dialers, keepalive
-// parameters, or observability interceptors. Transport security and service
-// token credentials managed by Client cannot be overridden.
+// parameters, or observability interceptors. Transport security, service token
+// authentication, and configured message limits remain enforced by Client.
 func WithDialOptions(opts ...grpc.DialOption) Option {
 	return func(o *clientOptions) error {
 		for _, opt := range opts {
